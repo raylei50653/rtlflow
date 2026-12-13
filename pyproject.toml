@@ -1,0 +1,37 @@
+[project]
+name = "rtlflow"
+version = "0.1.0"
+description = "TUI + engine: local llama.cpp model -> ACE-RTL loop on CVDP-format tasks -> Vivado OOC PPA"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Pinned to external/ACE-RTL/requirements.txt (superset of cvdp_benchmark's).
+    "pyyaml==6.0.2",
+    "requests==2.34.2",
+    "pydantic==2.10.6",
+    "openai==1.64.0",
+    "python-dotenv==1.2.2",
+    "psutil==6.0.0",
+    "nltk==3.10.3",
+    "tabulate==0.9.0",
+    "numpy==2.2.3",
+    "colorama==0.4.6",
+    "ruamel.yaml==0.18.15",
+    "tiktoken==0.9.0",
+    "huggingface_hub==1.24.0",
+    "cocotb==2.0.1",
+    "pytest==9.1.1",
+    # rtlflow itself
+    "httpx>=0.28",
+    "aiohttp>=3.12",
+    "pyslang>=9",
+]
+
+[project.scripts]
+rtlflow = "rtlflow.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["rtlflow"]

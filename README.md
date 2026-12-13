@@ -1,0 +1,97 @@
+# rtlflow
+
+Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
+[ACE-RTL](https://github.com/NVlabs/ACE-RTL) generator/reflector/coordinator loop
+→ [CVDP](https://github.com/NVlabs/cvdp_benchmark) cocotb harness (native, no Docker)
+→ Vivado OOC synthesis/implementation for PPA — driven from a TUI (planned).
+
+## Status
+
+| Phase | Scope | State |
+|---|---|---|
+| P0 | headless chain: gateway + ACE-RTL native runner + CVDP harness | working |
+| P1 | engine (state, events, detach) + Vivado OOC stage | working |
+| P2 | Textual TUI | – |
+| P3 | own designs + PPA feedback loop | – |
+
+## Setup
+
+```sh
+scripts/setup.sh        # pinned ACE-RTL + CVDP checkouts, .venv (Python 3.12.16), dataset, golden check
+```
+
+## Run
+
+```sh
+rtlflow run --cid cid003 --difficulty easy --limit 5              # foreground
+rtlflow run --cid cid003 --difficulty easy --limit 5 --detach     # systemd user unit rtlflow-run-<id>
+rtlflow run --cid cid016 --id cvdp_copilot_Carry_Lookahead_Adder_0005 --vivado synth --clock-ns 3
+rtlflow runs                      # list runs
+rtlflow report <run>              # results.md: pass rate + PPA table
+rtlflow vivado <run> [--mode synth|impl] [--part ...] [--clock-ns ...]   # (re)run Vivado on passing designs
+rtlflow server [status|start|stop]
+```
+
+(`rtlflow` is `.venv/bin/rtlflow`.) If llama-server is not up on `config.toml [llm].base_url`,
+the launch script is started as the systemd user unit `rtlflow-llama-server`.
+
+Defaults are sized for one llama-server slot (`-np 1`): `--attempts 1 --workers 1`.
+ACE-RTL's own defaults (5 attempts × 4 datapoints) would only queue on that slot, and
+LLM cost can only be attributed to a task with one datapoint worker.
+
+## Vivado stage
+
+Every passing datapoint is sent to Windows Vivado (2025.2, called from WSL via
+`cmd.exe`) while the next datapoint is generated; at most `[vivado].max_parallel`
+jobs run, each waits for `[vivado].min_free_gb` free Windows RAM.
+
+- Sources and top come from the passing harness's `.env` (`VERILOG_SOURCES`,
+  `TOPLEVEL`), i.e. exactly what the testbench compiled. Default parameters.
+- pyslang finds the ports; 1-bit inputs named like `clk`/`clock`/`aclk` are clocks.
+  Sequential tops: `create_clock` per clock (async groups if several), inputs
+  0.25/0.50 ns, outputs 0 ns (the yolo26_fpga OOC budget). Combinational tops:
+  virtual clock, so WNS is in→out path delay against the period.
+- `synth_design -mode out_of_context`, then (impl) opt/place/phys_opt/route.
+  Success is read from the reports; `vivado.bat` exit codes are unreliable.
+- Results are cached by content hash in `~/.cache/rtlflow/vivado/<key>/`.
+- Default part `xczu7eg-ffvc1156-2-e` @ 4 ns (the part yolo26_fpga's license and
+  flow are proven on). A tiny module still costs ~2.5 min (impl) — mostly Vivado
+  start-up, device load and the fixed synth/P&R overhead.
+- Fmax is `1/(period − WNS)`, a path-delay figure; it ignores clocking limits.
+
+## How the pieces connect
+
+```
+rtlflow.run ──► ACE-RTL ace_cvdp_native_runner.py  (subprocess, workspace = this repo)
+                 │  generator / reflector / coordinator calls
+                 │  NVIDIA_BASE_URL=http://127.0.0.1:<port>/v1, model=nvidia/rtlflow-<role>
+                 ▼
+             rtlflow.gateway  (in-process, ephemeral port)
+                 │  per-role sampling + thinking from config.toml, max_tokens cap,
+                 │  live text -> runs/<id>/llm/, llm_start/llm_end -> runs/<id>/events.jsonl
+                 ▼
+             llama-server :9931
+```
+
+ACE-RTL's reflector and coordinator use its built-in NVIDIA-API backend, which
+ignores `ACE_RTL_LLM_SCRIPT`; overriding `NVIDIA_BASE_URL` is what routes all
+three roles to the local model. Model names must start with `nvidia/` to pass
+ACE-RTL's provider check.
+
+The CVDP harness runs natively through ACE-RTL's patch of `Repository.obj_harness`
+(it executes each row's docker-compose `command` on the host). Every process gets
+`config.tool_env()`: `.venv/bin` first, so `pytest`/cocotb come from the project
+env, then Verilator from `[tools].extra_path`.
+
+## Run directory
+
+```
+runs/<run_id>/
+  run.json       args, config, llama-server props, repo revisions, tool versions
+  state.json     current state of every task (atomic snapshots; the TUI reads this)
+  events.jsonl   run_* / task_* / iteration / llm_* / vivado_* history
+  llm/           <call>.content.txt, <call>.reasoning.txt (written while streaming)
+  ace/<ace-run>/ ACE-RTL artifacts: datapoints/<id>/attempt_N/iter_NN/, summary.json, results.md
+  ace.log
+  results.json, results.md
+```

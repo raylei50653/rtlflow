@@ -1,0 +1,47 @@
+# rtlflow configuration. Paths may use ~. Override any key with RTLFLOW_<SECTION>_<KEY>.
+
+[llm]
+# llama-server (OpenAI-compatible). Upstream default port is 9931.
+base_url = "http://127.0.0.1:9931/v1"
+launch_script = "~/developer/models/scripts/llama-server-qwen4-35b.sh"
+# One server serves every ACE-RTL role; the role travels in the model name
+# (local-generator / local-reflector / local-coordinator) and picks the sampling below.
+request_timeout_s = 1800
+max_tokens = 16384
+
+# Qwen4 sampling, from the launch script header.
+[llm.roles.generator]
+thinking = false
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+presence_penalty = 1.5
+
+[llm.roles.reflector]
+thinking = true
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[llm.roles.coordinator]
+thinking = true
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[tools]
+# Prepended to PATH for every harness/ACE-RTL process (after the project .venv/bin).
+extra_path = ["~/.local/opt/verilator/bin"]
+
+[vivado]
+root = "/mnt/c/AMDDesignTools/2025.2/Vivado"
+work = "/mnt/d/Documents/vivado/rtlflow"
+cmd = "/mnt/c/Windows/System32/cmd.exe"
+part = "xczu7eg-ffvc1156-2-e"
+clock_ns = 4.0
+jobs = 4
+max_parallel = 2
+# Wait before starting a Vivado job until Windows has this much free RAM (WSL's VM counts against it).
+# CVDP-size modules need ~2-3 GB; yolo26_fpga's 10 GB rule is for full-core runs.
+min_free_gb = 4
+timeout_s = 1800
