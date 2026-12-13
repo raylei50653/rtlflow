@@ -3,7 +3,7 @@
 Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
 [ACE-RTL](https://github.com/NVlabs/ACE-RTL) generator/reflector/coordinator loop
 → [CVDP](https://github.com/NVlabs/cvdp_benchmark) cocotb harness (native, no Docker)
-→ Vivado OOC synthesis/implementation for PPA — driven from a TUI (planned).
+→ Vivado OOC synthesis/implementation for PPA — driven from a Textual TUI.
 
 ## Status
 
@@ -11,7 +11,7 @@ Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
 |---|---|---|
 | P0 | headless chain: gateway + ACE-RTL native runner + CVDP harness | working |
 | P1 | engine (state, events, detach) + Vivado OOC stage | working |
-| P2 | Textual TUI | – |
+| P2 | Textual TUI | working |
 | P3 | own designs + PPA feedback loop | – |
 
 ## Setup
@@ -19,6 +19,30 @@ Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
 ```sh
 scripts/setup.sh        # pinned ACE-RTL + CVDP checkouts, .venv (Python 3.12.16), dataset, golden check
 ```
+
+## TUI
+
+```sh
+rtlflow            # or: rtlflow tui
+```
+
+```
+┌ status: LLM ● model busy/idle tok t/s │ runs active │ vivado running/queued │ RAM │ GPU ┐
+│ Runs (status, passed)   │ Tasks: status, iters, LLM min, tokens, vivado, LUT/FF/DSP, WNS, met │
+│                         ├──────────────────────────────────────────────────────────────────┤
+│ Summary of the run      │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Sim │ 5 Vivado │ 6 Events       │
+└ n new run · x stop run · e open RTL in $EDITOR · r reload · 1-6 tabs · q quit ─────────────┘
+```
+
+- **Live**: the LLM call in progress (role, tokens, t/s, thinking then answer), streamed
+  from `runs/<id>/llm/`; follows the end unless you scroll up.
+- **RTL**: the passing candidate (or the latest one); **Sim**: the evaluator report of the
+  last failing iteration, i.e. what the reflector saw; **Vivado**: utilization, timing,
+  lint, latches and the critical path.
+- **New run** starts `rtlflow run … --detach`; **Stop run** stops its systemd unit (the
+  engine stops ACE-RTL and the run's Vivado jobs, and keeps finished results).
+- The TUI only reads run files and starts/stops units, so it can be closed and reopened
+  at any time; WNS marked `ᶜ` is a combinational top (virtual clock).
 
 ## Run
 

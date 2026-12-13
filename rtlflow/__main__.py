@@ -1,5 +1,6 @@
 """rtlflow command line.
 
+    rtlflow [tui]              the TUI
     rtlflow run ...            run ACE-RTL + Vivado on CVDP rows (see `rtlflow run -h`)
     rtlflow runs               list runs and their state
     rtlflow report RUN         print (and rewrite) results for a run
@@ -105,6 +106,10 @@ def cmd_server(args: argparse.Namespace) -> int:
 
 def main() -> int:
     argv = sys.argv[1:]
+    if not argv or argv[0] == "tui":
+        from rtlflow.tui.app import main as tui_main
+
+        return tui_main()
     if argv and argv[0] == "run":
         from rtlflow import run
 
@@ -117,6 +122,7 @@ def main() -> int:
 
     p = argparse.ArgumentParser(prog="rtlflow", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tui", help="the TUI (default)")
     sub.add_parser("run", help="see rtlflow run -h")
     sub.add_parser("golden", help="see rtlflow golden -h")
     sub.add_parser("runs").set_defaults(fn=cmd_runs)

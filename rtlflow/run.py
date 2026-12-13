@@ -318,7 +318,7 @@ class Engine:
                              passed=results["totals"]["passed"], total=results["totals"]["tasks"])
             gw.stop()
         print(report.markdown(results))
-        return 0 if status == "done" else 1
+        return 0 if status in ("done", "stopped") else 1
 
 
 # ---------------------------------------------------------------- CLI
