@@ -49,6 +49,8 @@ def stage(t: dict[str, Any], role: str | None, called: bool) -> str:
     """Which box the task is in now. role: the LLM call in progress; called: the model was asked at least once."""
     if t["status"] in ("queued", "stopped", "failed"):
         return {"queued": "spec"}.get(t["status"], "end")
+    if (t.get("opt") or {}).get("status") == "running":
+        return "optimize"
     if t["status"] == "passed":
         return "vivado" if (t.get("vivado") or {}).get("status") in ("queued", "running") else "end"
     if role:
@@ -56,8 +58,9 @@ def stage(t: dict[str, Any], role: str | None, called: bool) -> str:
     return "simulate" if called else "spec"
 
 
-def pipeline(t: dict[str, Any], role: str | None, called: bool, lint: bool, vivado: bool, width: int) -> Text:
-    """Spec -> Generate -> Lint -> Simulate -> Vivado, with the way back through Reflect underneath."""
+def pipeline(t: dict[str, Any], role: str | None, called: bool, lint: bool, vivado: bool, width: int,
+             optimize: bool = False) -> Text:
+    """Spec -> Generate -> Lint -> Simulate -> Vivado (-> Optimize), with the way back through Reflect underneath."""
     now = stage(t, role, called)
     its, lints = t.get("iterations") or [], t.get("lint") or []
     passed = t["status"] == "passed"
@@ -75,6 +78,10 @@ def pipeline(t: dict[str, Any], role: str | None, called: bool, lint: bool, viva
             viv.get("status") or "", "todo")
         if viv.get("status") == "done":
             states["VIVADO"] = "done" if viv.get("met") else "failed"
+    if opt := t.get("opt"):
+        states["OPTIMIZE"] = "active" if opt["status"] == "running" else "done"
+    elif optimize:
+        states["OPTIMIZE"] = "todo"
     if not lint:
         del states["LINT"]
 
@@ -139,6 +146,48 @@ def vivado_tiles(v: dict[str, Any]) -> Table:
         g.add_column(ratio=1)
     g.add_row(*cells)
     return g
+
+
+VERDICTS = {  # of a rewrite: (text, colour)
+    "writing": ("writing", AMBER), "lint": ("lint failed", RED), "interface": ("ports changed", RED), "duplicate": ("seen before", DIM),
+    "sim": ("test failed", RED), "differs": ("behaves differently", RED), "vivado": ("in Vivado", AMBER), "error": ("error", RED)}
+
+
+def fom_view(opt: dict[str, Any], width: int) -> Group:
+    """The search for a better figure of merit: every rewrite, what became of it, and how it compares."""
+    rows = [opt["base"], *opt["variants"]]
+    best = next(v for v in rows if v["name"] == opt["best"])
+    top = max((v["metrics"].get("fom") or 0) for v in rows) or 1
+    base, gain = opt["base"]["metrics"]["fom"], (best["metrics"]["fom"] or 0) / opt["base"]["metrics"]["fom"]
+    tiles = Table.grid(expand=True, padding=(0, 1))
+    for _ in range(4):
+        tiles.add_column(ratio=1)
+    num = lambda x: f"{x:.0f}" if x >= 100 else f"{x:.1f}"  # noqa: E731
+    tiles.add_row(tile("round", str(opt["round"]), f"of {opt['rounds']} · " + {"plan": "ideas", "verify": "write and test", "measure": "Vivado",
+                                                                               "done": "finished"}[opt["stage"]], BLUE),
+                  tile("FOM at the start", num(base), "MHz/(mW·cell)", TEXT), tile("best FOM", num(best["metrics"]["fom"]), f"version {best['name']}", GREEN),
+                  tile("gain", f"{gain:.2f}", "times", GREEN if gain > 1 else DIM))
+    g = Table(box=None, expand=True, padding=(0, 1), header_style=f"bold {TEXT}")
+    for name, just in (("version", "left"), ("LUT", "right"), ("FF", "right"), ("period ns", "right"), ("µW", "right"), ("FOM", "right")):
+        g.add_column(name, justify=just, no_wrap=True)
+    g.add_column("", ratio=1)
+    bar = max(10, width - 62)
+    for v in rows:
+        m, won = v["metrics"], v is best
+        style = f"bold {GREEN}" if won else TEXT
+        if m.get("fom"):
+            n = max(1, round(bar * m["fom"] / top))
+            g.add_row(Text(("★ " if won else "  ") + v["name"], style), *(Text(s, style) for s in (
+                f"{m['lut']:.0f}", f"{m['ff']:.0f}", f"{m['min_period_ns']:.2f}", f"{m['dynamic_uw']:.0f}", num(m["fom"]))),
+                Text("█" * n, GREEN if won else BLUE))
+        else:
+            text, colour = VERDICTS.get(v["verdict"], (v["verdict"], DIM))
+            g.add_row(Text("  " + v["name"], DIM), *[Text("–", DIM)] * 5,
+                      Text.assemble((text, colour), (f"  {v['detail']}" if v["verdict"] != "writing" else "", DIM), no_wrap=True, overflow="ellipsis"))
+    said = lambda v: Text(v["idea"].replace("`", ""), TEXT)  # noqa: E731
+    ideas = [boxed(said(v), f"idea {v['name']}", GREEN if v is best else BLUE) for v in reversed(opt["variants"])][:3]
+    return Group(tiles, g, Text(), *([boxed(said(best), f"best: {best['name']}", GREEN)] if opt["status"] != "running"
+                                     and best is not opt["base"] else ideas))
 
 
 # ---------------------------------------------------------------- WaveDrom

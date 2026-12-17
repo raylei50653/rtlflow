@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from rtlflow import ace_artifacts as aa
-from rtlflow import config, llm_server, report, vivado
+from rtlflow import config, llm_server, optimize, report, vivado
 from rtlflow.events import EventLog
 from rtlflow.gateway import Gateway, bound_port, role_model_name, serve
 from rtlflow.state import RunState
@@ -164,6 +164,7 @@ class Engine:
                                                           "difficulty": r["categories"][1]} for r in rows},
                               workers=args.workers)
         self.events.subscribe(self.state.on_event)
+        self.rows = {r["id"]: r for r in rows}
         self.ids = [r["id"] for r in rows]
         self.finished: set[str] = set()
         self.settings = vivado.Settings(
@@ -304,8 +305,13 @@ class Engine:
                 rc = self.proc.wait()
             self.scan()  # pick up the last datapoint
             self.state.update(current=None, status="vivado" if self.vivado_futures else "finishing")
+            if self.vivado_futures:  # nothing is left for the model to write for now
+                llm_server.make_room(float(config.get("vivado", "min_free_gb", 4)), self.log)
             for fut in list(self.vivado_futures.values()):
                 fut.result()
+            if self.args.optimize:
+                optimize_tasks(self.run_dir, self.state, self.events, self.rows, port, self.settings, self.args.optimize,
+                               self.args.variants, self.log)
         except Stop:
             status = "stopped"
             self.stopping = True
@@ -323,6 +329,7 @@ class Engine:
                 if task["status"] in ("queued", "running"):
                     self.state.task_update(tid, status="stopped")
         finally:
+            end_optimizing(self.state)
             self.pool.shutdown(wait=False, cancel_futures=True)
             if rc not in (0, None) and status == "done":
                 status = "failed"
@@ -335,6 +342,99 @@ class Engine:
             gw.stop()
         print(report.markdown(results))
         return 0 if status in ("done", "stopped") else 1
+
+
+def optimize_tasks(run_dir: Path, state: RunState, events: EventLog, rows: dict[str, dict[str, Any]], port: int,
+                   settings: vivado.Settings, rounds: int, variants: int, log: Any) -> None:
+    """Search for a better figure of merit for every passing design that has one."""
+    min_gb = float(config.get("vivado", "min_free_gb", 4))
+    model = optimize.asker(port)
+
+    def ask(*args: Any) -> str:
+        llm_server.ensure(log=log)  # it may have made room for Vivado
+        return model(*args)
+
+    for tid, t in state.data["tasks"].items():
+        base = t.get("vivado") or {}
+        harness = next((h for ace in aa.ace_run_dirs(run_dir / "ace") if (dp := aa.datapoint_dirs(ace).get(tid))
+                        if (h := aa.passing_harness(dp))), None)
+        if t["status"] != "passed" or not base.get("fom") or harness is None or tid not in rows:
+            continue
+        state.update(current=tid, status="optimizing")
+        events.emit("opt_start", id=tid, fom=base["fom"], rounds=rounds, variants=variants)
+        seen: dict[str, str] = {}
+
+        def update(snap: dict[str, Any], tid: str = tid, seen: dict[str, str] = seen) -> None:
+            state.task_update(tid, opt=snap)
+            for v in snap["variants"]:
+                if v["verdict"] not in ("writing", seen.get(v["name"])):
+                    seen[v["name"]] = v["verdict"]
+                    events.emit("opt_variant", id=tid, variant=v["name"], verdict=v["verdict"], detail=v["detail"][:200],
+                                fom=v["metrics"].get("fom"))
+
+        result = optimize.Optimizer(
+            run_dir / "opt" / tid, rows[tid]["input"]["prompt"], harness, base, settings, ask, rounds=rounds,
+            variants=variants, tag=f"{run_dir.name}-{tid.removeprefix('cvdp_copilot_')}-opt", update=update,
+            before_vivado=lambda: llm_server.make_room(min_gb, log), log=log).run()
+        best = next((v for v in result["variants"] if v["name"] == result["best"]), result["base"])
+        events.emit("opt_end", id=tid, best=result["best"], fom=best["metrics"].get("fom"), base_fom=base["fom"])
+    state.update(current=None)
+
+
+def end_optimizing(state: RunState) -> None:
+    """A search that was interrupted is over: what it found so far stands."""
+    for tid, t in state.data["tasks"].items():
+        if (t.get("opt") or {}).get("status") == "running":
+            state.task_update(tid, opt={**t["opt"], "status": "stopped", "stage": "done", "ended": time.time()})
+
+
+def optimize_main(argv: list[str]) -> int:
+    """rtlflow optimize <run>: the optimisation stage alone, on a finished run."""
+    from rtlflow.__main__ import _run_dir
+
+    p = argparse.ArgumentParser(prog="rtlflow optimize", description=optimize.__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("run")
+    p.add_argument("--task", help="only this task")
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--variants", type=int, default=3, help="rewrites per round")
+    args = p.parse_args(argv)
+    run_dir = _run_dir(args.run)
+    run = json.loads((run_dir / "run.json").read_text())
+    rows = {r["id"]: r for r in map(json.loads, Path(run["args"]["dataset"]).read_text().splitlines())
+            if r["id"] in run["ids"] and (not args.task or args.task in r["id"])}
+    settings = vivado.Settings(**run["vivado_settings"])
+    events, state = EventLog(run_dir / "events.jsonl"), RunState.resume(run_dir)
+    events.subscribe(state.on_event)
+
+    def on_signal(signum: int, _frame: Any) -> None:
+        raise Stop(signal.Signals(signum).name)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    gw = GatewayThread(run_dir, events)
+    status = "done"
+    log = lambda m: print(f"[rtlflow] {m}", flush=True)  # noqa: E731
+    state.update(status="optimizing", ended=None, gateway_port=gw.start())
+    try:
+        for tid, t in state.data["tasks"].items():  # measured by an older flow: no power, so no FOM to start from
+            if tid in rows and t["status"] == "passed" and (t.get("vivado") or {}).get("flow") != vivado.FLOW_VERSION:
+                dp = next(d[tid] for ace in aa.ace_run_dirs(run_dir / "ace") if tid in (d := aa.datapoint_dirs(ace)))
+                m = vivado.run(vivado.design_from_harness(aa.passing_harness(dp)), settings, tag=run_dir.name, log=log)
+                state.task_update(tid, vivado={**m, "status": "done" if m.get("status") == "ok" else "error"})
+        optimize_tasks(run_dir, state, events, rows, gw.port, settings, args.rounds, args.variants, log)
+    except Stop:
+        status = "stopped"
+        vivado.kill_windows_vivado(f"{run_dir.name}-")
+    finally:
+        end_optimizing(state)
+        state.update(status=status, ended=time.time(), current=None)
+        results = report.build(run_dir)
+        (run_dir / "results.json").write_text(json.dumps(results, indent=1, default=str))
+        (run_dir / "results.md").write_text(report.markdown(results))
+        gw.stop()
+    print(report.markdown(results))
+    return 0
 
 
 # ---------------------------------------------------------------- CLI
@@ -354,6 +454,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--lint-fix", choices=["lines", "full"], default=config.get("lint", "fix_mode", "lines"),
                    help="lint-fix rounds: generator edits numbered lines, or rewrites the whole file")
     p.add_argument("--vivado", choices=["off", "synth", "impl"], default="impl")
+    p.add_argument("--optimize", type=int, default=0, metavar="ROUNDS",
+                   help="afterwards search for a better FOM = Fmax / (dynamic power x (LUT + FF)), this many rounds")
+    p.add_argument("--variants", type=int, default=3, help="rewrites per optimisation round")
     p.add_argument("--part", default=None)
     p.add_argument("--clock-ns", type=float, default=None)
     p.add_argument("--name", default=None, help="run id suffix")

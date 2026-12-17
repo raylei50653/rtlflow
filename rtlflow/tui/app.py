@@ -18,6 +18,7 @@ closed and reopened at any time without affecting a run.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -177,6 +178,9 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
                              id="lint")
                 yield Label("clock ns")
                 yield Input(str(config.get("vivado", "clock_ns", 4.0)), id="clock", type="number")
+                yield Label("optimize FOM")
+                yield Select([("off", 0), *((f"{n} round{'s' * (n > 1)}", n) for n in (1, 2, 3, 5))], value=0, allow_blank=False,
+                             id="optimize")
                 yield Label("name")
                 yield Input(placeholder="optional suffix", id="name")
             with Horizontal(classes="buttons"):
@@ -204,6 +208,8 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
             argv += ["--limit", val("limit")]
         if val("clock"):
             argv += ["--clock-ns", val("clock")]
+        if val("optimize"):
+            argv += ["--optimize", str(val("optimize"))]
         if val("name"):
             argv += ["--name", val("name")]
         self.dismiss(argv)
@@ -302,7 +308,8 @@ class RtlflowApp(App):
         Binding("3", "tab('rtl')", "RTL", show=False),
         Binding("4", "tab('sim')", "Sim", show=False),
         Binding("5", "tab('viv')", "Vivado", show=False),
-        Binding("6", "tab('events')", "Events", show=False),
+        Binding("6", "tab('fom')", "FOM", show=False),
+        Binding("7", "tab('events')", "Events", show=False),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -364,7 +371,9 @@ class RtlflowApp(App):
                         yield VerticalScroll(Static(id="sim-text"))
                     with TabPane("5 Vivado", id="viv"):
                         yield VerticalScroll(Static(id="viv-text"))
-                    with TabPane("6 Events", id="events"):
+                    with TabPane("6 FOM", id="fom"):
+                        yield VerticalScroll(Static(id="fom-text"))
+                    with TabPane("7 Events", id="events"):
                         yield RichLog(id="event-log", max_lines=3000, wrap=False)
         yield Footer()
 
@@ -500,7 +509,7 @@ class RtlflowApp(App):
             out.update("")
             return
         role = None
-        if t["status"] == "running" and self.st.get("current") in (None, self.task_id):
+        if t["status"] == "running" and self.st.get("current") in (None, self.task_id) and not t.get("opt"):
             calls = self.active_calls()
             role = calls[0]["role"] if calls else None
             if role:
@@ -511,7 +520,8 @@ class RtlflowApp(App):
         if not self.run_args:  # written once the model is loaded
             self.run_args = replay.read_json(self.run_dir / "run.json").get("args") or {}
         out.update(look.pipeline(t, role, called, lint=bool(t.get("lint")) or not self.run_args or self.run_args.get("lint") == "on",
-                                 vivado=self.run_args.get("vivado") != "off", width=self.size.width - 2))
+                                 vivado=self.run_args.get("vivado") != "off", width=self.size.width - 2,
+                                 optimize=bool(self.run_args.get("optimize"))))
 
     def action_follow(self) -> None:
         self.follow = not self.follow
@@ -536,7 +546,7 @@ class RtlflowApp(App):
         its, lints, viv = t.get("iterations") or [], t.get("lint") or [], (t.get("vivado") or {}).get("status")
         sims = [s for s in self.steps if s.is_sim]
         new = {"task": self.task_id, "status": t["status"], "its": len(its), "lints": len(lints), "viv": viv,
-               "why": len(its) if sims and story.reflection(sims[-1])[1] else 0}
+               "why": len(its) if sims and story.reflection(sims[-1])[1] else 0, "opt": (t.get("opt") or {}).get("status")}
         old, self.seen = self.seen, new
         scenes: list[tuple[str, float]] = []
         if old.get("task") != new["task"] or old["status"] == "queued" != t["status"]:
@@ -549,6 +559,8 @@ class RtlflowApp(App):
             scenes = [("verdict", 8)]
         elif new["viv"] != old["viv"] and viv == "done" and not waiting:
             scenes = [("viv", 10)]
+        elif new["opt"] != old.get("opt") and new["opt"] == "done":
+            scenes = [("fom", 14)]
         if scenes:
             self.scenes, self.scene_until = scenes, 0.0
         if now < self.scene_until:
@@ -560,6 +572,8 @@ class RtlflowApp(App):
             self.scene_until = now + seconds
             self.show_tab("iters" if pane in ("why", "verdict") else pane)
             self.pan(pane, seconds)
+        elif new["opt"]:  # the model's words while it writes, the table otherwise
+            self.show_tab("live" if new["opt"] == "running" and self.is_writing() else "fom")
         elif t["status"] != "running" or self.is_writing():  # stay while the model is only reading its prompt
             self.show_tab("live" if t["status"] == "running" else "spec" if t["status"] == "queued" else "viv" if viv not in (None, "pending", "skipped")
                           else "iters")
@@ -579,7 +593,7 @@ class RtlflowApp(App):
         """Scroll slowly through a pane that is longer than the screen while it is shown; "why": to the fix."""
         scroll = self.query_one("#iter-scroll" if pane in ("iters", "why", "verdict") else f"#{pane} VerticalScroll", VerticalScroll)
         scroll.scroll_home(animate=False)
-        if pane in ("viv", "verdict"):  # what matters is at the top
+        if pane in ("viv", "verdict", "fom"):  # what matters is at the top
             return
 
         def start() -> None:
@@ -792,7 +806,7 @@ class RtlflowApp(App):
             return
         t = self.st["tasks"][self.task_id]
         key = (self.task_id, len(t.get("iterations", [])), len(t.get("lint") or []), t["status"],
-               (t.get("vivado") or {}).get("status"))
+               (t.get("vivado") or {}).get("status"), json.dumps(t.get("opt"), default=str))
         if key == self.detail_key and not force:
             return
         self.detail_key = key
@@ -810,6 +824,11 @@ class RtlflowApp(App):
             self.render_sim()
         elif pane == "viv":
             self.render_vivado(self.st["tasks"][self.task_id])
+        elif pane == "fom":
+            opt = self.st["tasks"][self.task_id].get("opt")
+            self.query_one("#fom-text", Static).update(
+                look.fom_view(opt, self.query_one("#fom").size.width) if opt else
+                Text("no FOM optimisation in this run (rtlflow optimize <run>, or 'optimize' in the New run dialog)", style="grey50"))
 
     def render_spec(self) -> None:
         assert self.run_dir and self.task_id
@@ -1067,6 +1086,10 @@ class RtlflowApp(App):
         tasks = (self.st or {}).get("tasks", {}).values()
         viv_running = sum((t.get("vivado") or {}).get("status") == "running" for t in tasks)
         viv_queued = sum((t.get("vivado") or {}).get("status") == "queued" for t in tasks)
+        for opt in (t["opt"] for t in tasks if t.get("opt")):
+            waiting = sum(v["verdict"] == "vivado" for v in opt["variants"]) if opt["stage"] == "measure" else 0
+            running = min(waiting, int(config.get("vivado", "max_parallel", 2)))
+            viv_running, viv_queued = viv_running + running, viv_queued + waiting - running
         parts.append((f"  │ runs active {runs_active}", ""))
         parts.append((f"  │ vivado {viv_running} running {viv_queued} queued", "cyan" if viv_running else ""))
         h = self.host

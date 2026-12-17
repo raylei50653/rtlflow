@@ -113,7 +113,7 @@ async def film(source: Path, task: str | None, speed: float, size: tuple[int, in
     return shots, zero
 
 
-async def start_run(pilot: Any, cid: str, task: str) -> None:
+async def start_run(pilot: Any, cid: str, task: str, optimize: int = 0) -> None:
     """Fill in the New run dialog as a person would."""
     app = pilot.app
     while not app.dataset_idx:
@@ -127,13 +127,18 @@ async def start_run(pilot: Any, cid: str, task: str) -> None:
         await pilot.press("underscore" if c == "_" else c)
         await asyncio.sleep(0.08)
     await asyncio.sleep(1.0)
+    if optimize:
+        app.screen.query_one("#optimize", Select).focus()
+        await asyncio.sleep(0.5)
+        app.screen.query_one("#optimize", Select).value = optimize
+        await asyncio.sleep(1.2)
     app.screen.query_one("#start", Button).focus()
     await asyncio.sleep(0.8)
     await pilot.press("enter")
 
 
 async def film_live(cid: str, task: str, size: tuple[int, int], out: Path, tail: float,
-                    limit: float) -> tuple[list[tuple[float, Path]], str]:
+                    limit: float, optimize: int = 0) -> tuple[list[tuple[float, Path]], str]:
     """Frames of a real run, and its id."""
     app = RtlflowApp(follow=True)
     shots: list[tuple[float, Path]] = []
@@ -144,7 +149,7 @@ async def film_live(cid: str, task: str, size: tuple[int, int], out: Path, tail:
         while end is None or time.time() < end:
             t = time.time()
             if starter is None and t > begin + HOME_S:
-                starter = asyncio.create_task(start_run(pilot, cid, task))
+                starter = asyncio.create_task(start_run(pilot, cid, task, optimize))
             if run_id is None and app.run_id and app.run_id not in before:
                 run_id = app.run_id
                 print(f"filming {run_id}", file=sys.stderr, flush=True)
@@ -188,6 +193,7 @@ def main() -> int:
     p.add_argument("--live", metavar="CID", help="start a real run of --task in this category instead of a replay")
     p.add_argument("--limit", type=float, default=3600, help="longest live run to film, in seconds")
     p.add_argument("--task")
+    p.add_argument("--optimize", type=int, default=0, help="with --live: rounds of FOM optimisation")
     p.add_argument("--speed", type=float, default=1)
     p.add_argument("--size", default="120x34")
     p.add_argument("--width", type=int, default=1560, help="video width in pixels")
@@ -199,7 +205,7 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
     cols, rows = (int(v) for v in a.size.split("x"))
     if a.live:
-        shots, run_id = asyncio.run(film_live(a.live, a.task, (cols, rows), work, a.tail, a.limit))
+        shots, run_id = asyncio.run(film_live(a.live, a.task, (cols, rows), work, a.tail, a.limit, a.optimize))
         started = next(e["ts"] for e in events.read(config.RUNS / run_id / "events.jsonl") if e["type"] == "run_start")
         side = {"run": run_id, "zero": round(started - shots[0][0], 2), "speed": 1}
     else:

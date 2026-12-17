@@ -119,6 +119,10 @@ def main() -> int:
         from rtlflow import run
 
         return run.main(argv[1:])
+    if argv and argv[0] == "optimize":
+        from rtlflow import run
+
+        return run.optimize_main(argv[1:])
     if argv and argv[0] == "replay":
         return replay.main(argv[1:], _run_dir)
     if argv and argv[0] == "golden":
@@ -131,6 +135,7 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tui", help="the TUI (default)")
     sub.add_parser("run", help="see rtlflow run -h")
+    sub.add_parser("optimize", help="see rtlflow optimize -h")
     sub.add_parser("replay", help="see rtlflow replay -h")
     sub.add_parser("golden", help="see rtlflow golden -h")
     sub.add_parser("runs").set_defaults(fn=cmd_runs)

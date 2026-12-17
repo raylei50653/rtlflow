@@ -33,7 +33,7 @@ def build(run_dir: Path) -> dict[str, Any]:
             "wns": timing.get("wns"), "whs": timing.get("whs"), "fmax_mhz": v.get("fmax_mhz"),
             "min_period_ns": v.get("min_period_ns"), "dynamic_uw": (v.get("power") or {}).get("dynamic_uw"), "fom": v.get("fom"),
             "met": v.get("met"), "combinational": v.get("combinational"), "latches": v.get("latches"),
-            "lint_warnings": (v.get("lint") or {}).get("warnings"),
+            "lint_warnings": (v.get("lint") or {}).get("warnings"), "opt": t.get("opt"),
         }
         tasks.append(row)
         g = groups[f"{row['category']}/{row['difficulty']}"]
@@ -94,4 +94,12 @@ def markdown(r: dict[str, Any]) -> str:
             f"| {_f(row['ff'], '{:.0f}')} | {_f(row['dsp'], '{:.0f}')} | {_f(row['bram'])} | {_f(row['wns'], '{:.3f}')} "
             f"| {_f(row['fmax_mhz'], '{:.0f}')}{' (comb)' if row['combinational'] else ''} "
             f"| {_f(row['dynamic_uw'], '{:.0f}')} | {_f(row['fom'], '{:.0f}')} | {met} |")
+    for row in r["tasks"]:
+        if opt := row.get("opt"):
+            lines += ["", f"FOM optimisation of {row['id'].removeprefix('cvdp_copilot_')}: best is **{opt['best']}**", "",
+                      "| version | result | LUT | FF | min period ns | dyn µW | FOM | idea |", "|---|---|---|---|---|---|---|---|"]
+            for v in [opt["base"], *opt["variants"]]:
+                m = v["metrics"]
+                lines.append(f"| {v['name']} | {v['verdict']} | {_f(m.get('lut'))} | {_f(m.get('ff'))} | {_f(m.get('min_period_ns'))} "
+                             f"| {_f(m.get('dynamic_uw'))} | {_f(m.get('fom'))} | {v['idea'].replace('|', '/')[:160]} |")
     return "\n".join(lines) + "\n"

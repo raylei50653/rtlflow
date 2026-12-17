@@ -281,7 +281,7 @@ def figure_of_merit(m: dict[str, Any]) -> float | None:
     area = util.get("lut", 0) + util.get("ff", 0)
     if not (m.get("fmax_mhz") and uw and area) or any(util.get(k) for k in ("dsp", "bram", "uram")):
         return None
-    return round(m["fmax_mhz"] / (uw / 1000 * area), 1)
+    return float(f"{m['fmax_mhz'] / (uw / 1000 * area):.4g}")
 
 
 def parse_route_status(text: str) -> str | None:

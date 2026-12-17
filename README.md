@@ -157,6 +157,18 @@ jobs run, each waits for `[vivado].min_free_gb` free Windows RAM.
   I/O buffers and no clock tree, so it covers the module's logic and wires only: good for comparing versions of a module.
 - FOM = Fmax / (dynamic power × (LUT + FF)), in MHz per mW per cell; higher is better. Not given for designs with DSPs/RAMs.
 
+### FOM optimisation
+
+`rtlflow run --optimize 3` (or "optimize FOM" in the New run dialog) goes on after Vivado; `rtlflow optimize <run>` does
+it for a finished run. Each round the model proposes `--variants` rewrites of the best version so far, given Vivado's
+numbers and what was tried before. A rewrite counts only if lint is clean, ports and parameters are unchanged, the
+benchmark's testbench passes with five random seeds, and it agrees with the original on 40,000 random cycles over the
+whole input range (`optimize.compare`: flags in every cycle, results while a flag is high). That last check exists
+because testbenches often try a narrow range, and dropping the rest would look like an improvement. Then Vivado
+measures it, and the best FOM is the start of the next round. Files are in `runs/<id>/opt/<task>/`, the table in
+`results.md` and the TUI's FOM tab. The comparison covers the default parameters and single-clock designs only.
+If Windows is short of memory, llama-server is stopped while Vivado runs and started again for the next round.
+
 ## How the pieces connect
 
 ```

@@ -38,6 +38,15 @@ class RunState:
         }
         self.save()
 
+    @classmethod
+    def resume(cls, run_dir: Path) -> RunState:
+        """Carry on with the state of a finished run, from this process."""
+        self = cls.__new__(cls)
+        self.path, self.lock, self.workers = run_dir / "state.json", threading.RLock(), 1
+        self.data = json.loads(self.path.read_text())
+        self.data["pid"] = os.getpid()
+        return self
+
     # -- mutation helpers (all take the lock and save) ----------------------
     def update(self, **fields: Any) -> None:
         with self.lock:

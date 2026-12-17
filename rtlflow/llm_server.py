@@ -68,6 +68,16 @@ def stop() -> None:
     subprocess.run(["systemctl", "--user", "stop", UNIT], check=False)
 
 
+def make_room(min_gb: float, log=print) -> None:
+    """Stop our llama-server if Windows is short of memory for Vivado and the model is idle; ensure() brings it back."""
+    from rtlflow import vivado
+
+    free = vivado.windows_free_gb()
+    if free is not None and free < min_gb and unit_active():
+        log(f"stopping llama-server to make room for Vivado ({free:.1f} GB free)")
+        stop()
+
+
 def ensure(wait_s: float = 600.0, log=print) -> None:
     ok, detail = health()
     if ok:

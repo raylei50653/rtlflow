@@ -22,7 +22,7 @@ import psutil
 from rtlflow import config, llm_server, replay
 from rtlflow import state as state_mod
 
-ACTIVE = {"starting", "running", "vivado", "finishing"}
+ACTIVE = {"starting", "running", "vivado", "optimizing", "finishing"}
 
 
 # ---------------------------------------------------------------- runs
