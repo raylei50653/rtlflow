@@ -5,3 +5,4 @@ datasets/
 runs/
 outputs/
 *.pyc
+video/out/

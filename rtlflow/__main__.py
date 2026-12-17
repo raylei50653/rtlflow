@@ -1,6 +1,6 @@
 """rtlflow command line.
 
-    rtlflow [tui]              the TUI
+    rtlflow [tui]              the TUI (`rtlflow tui --follow`: changes tabs by itself as a run goes on)
     rtlflow run ...            run ACE-RTL + Vivado on CVDP rows (see `rtlflow run -h`)
     rtlflow runs               list runs and their state
     rtlflow replay RUN         play a finished run back in the TUI (see `rtlflow replay -h`)
@@ -114,7 +114,7 @@ def main() -> int:
     if not argv or argv[0] == "tui":
         from rtlflow.tui.app import main as tui_main
 
-        return tui_main()
+        return tui_main(argv[1:])
     if argv and argv[0] == "run":
         from rtlflow import run
 

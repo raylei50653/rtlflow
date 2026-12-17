@@ -8,6 +8,9 @@ progress), Iterations (each candidate: why it failed, what changed), RTL,
 Lint/Sim, Vivado and Events. Picking a row in Iterations makes RTL and Lint/Sim
 show that step; on the last row they follow the run.
 
+Follow mode (`f`, or `rtlflow tui --follow`) changes tabs by itself as the run goes on,
+so a run can be filmed in one take without touching the keyboard.
+
 The TUI only reads what engines write (runs/<id>/state.json, events.jsonl,
 llm/, ace/) and starts/stops engines as systemd user units, so it can be
 closed and reopened at any time without affecting a run.
@@ -39,13 +42,13 @@ from textual.widgets import (Button, DataTable, Footer, Header, Input, Label, Ri
 from rtlflow import ace_artifacts as aa
 from rtlflow import config, replay
 from rtlflow import state as state_mod
-from rtlflow.tui import data, story
+from rtlflow.tui import data, look, story
 
-TASK_STATUS = {"passed": ("✔ pass", "green"), "failed": ("✘ fail", "red"), "running": ("⟳ run", "yellow"),
+TASK_STATUS = {"passed": ("✔ pass", "green"), "failed": ("✘ fail", "red"), "running": ("▶ run", "yellow"),
                "queued": ("· queued", "grey50"), "stopped": ("■ stop", "magenta")}
 RUN_STATUS = {"running": "yellow", "starting": "yellow", "vivado": "cyan", "finishing": "cyan", "done": "green",
               "failed": "red", "stopped": "magenta", "dead": "red"}
-VIVADO_STATUS = {"pending": ("–", "grey50"), "queued": ("queued", "grey62"), "running": ("⟳ vivado", "cyan"),
+VIVADO_STATUS = {"pending": ("–", "grey50"), "queued": ("queued", "grey62"), "running": ("▶ vivado", "cyan"),
                  "skipped": ("–", "grey50"), "error": ("error", "red")}
 EVENT_STYLE = {"run_start": "bold", "run_end": "bold", "task_start": "yellow", "task_end": "bold yellow",
                "iteration": "white", "llm_start": "grey50", "llm_end": "grey62", "vivado_start": "cyan",
@@ -68,23 +71,23 @@ def verdict_style(verdict: str) -> str:
     return {"PASS": "green", "FAIL": "red"}.get(verdict) or LINT_STYLE.get(verdict, "grey62")
 
 
-def failure_text(f: story.Failure) -> Text:
-    out = Text()
-    for i, line in enumerate(f.lines):
-        out.append(("✘ " if i == 0 else "  ") + (f"{f.where}  " if i == 0 and f.where else ""), "bold red")
-        out.append(line + "\n", "bold red" if i == 0 else "red")
-    if f.passed or f.failed:
-        out.append(f"{'  ' if f.lines else '✔ '}tests: {f.passed} passed, {f.failed} failed\n",
-                   "red" if f.failed else "bold green")
-    return out
+def failure_panel(f: story.Failure) -> Any:
+    """The verdict of a simulation, with the first thing that went wrong."""
+    counts = f"tests: {f.passed} passed, {f.failed} failed" if f.passed or f.failed else ""
+    if not f.lines and not f.failed:
+        return look.boxed(Text(counts or "passed", "bold green"), "✔ PASS", look.GREEN)
+    out = Text("\n").join([*(Text(line, "bold red" if i == 0 else "red") for i, line in enumerate(f.lines)),
+                           *([Text(counts, "grey62")] if counts else [])])
+    return look.boxed(out, "✘ FAIL" + (f" at {f.where}" if f.where else ""), look.RED)
 
 
 def diff_text(d: story.Diff) -> Text:
     out = Text(no_wrap=True)
+    width = max((len(line) for line in d.lines), default=0) + 2
     for line in d.lines:
-        style = ("green" if line.startswith("+") else "red" if line.startswith("-")
+        style = ("#7be6b4 on #123528" if line.startswith("+") else "#ff9dac on #3a1a2a" if line.startswith("-")
                  else "cyan" if line.startswith("@@") else "grey62")
-        out.append(line + "\n", style)
+        out.append(f"{line:{width}}\n", style)
     return out
 
 
@@ -248,15 +251,19 @@ class ReplayScreen(ModalScreen["tuple[int, bool] | None"]):
 class RtlflowApp(App):
     TITLE = "rtlflow"
     SUB_TITLE = "llama.cpp · ACE-RTL · CVDP · Vivado"
+    ENABLE_COMMAND_PALETTE = False
     CSS = """
+    HeaderIcon { visibility: hidden; }
     #status { height: 1; padding: 0 1; background: $panel; }
+    #pipe { height: 4; padding: 1 1 0 1; }
     #left { width: 46; }
     .compact #left { width: 42; }
     .no-left #left, .zoom #left, .zoom #tasks { display: none; }
-    #runs { height: 1fr; border: round $primary-darken-2; }
-    #summary { height: auto; border: round $primary-darken-2; padding: 0 1; }
+    #runs { height: 1fr; border: round #33406b; }
+    #summary { height: auto; border: round #33406b; padding: 0 1; }
+    #runs, #summary, #tasks { border-title-color: $accent; border-title-style: bold; }
     #right { width: 1fr; }
-    #tasks { height: 40%; border: round $primary-darken-2; }
+    #tasks { height: auto; max-height: 40%; border: round #33406b; }
     DataTable:focus { border: round $accent; }
     #detail { height: 1fr; }
     #detail VerticalScroll { padding: 0 1; }
@@ -264,9 +271,9 @@ class RtlflowApp(App):
     #runs, #iter-table { scrollbar-size-horizontal: 0; }
     #iter-table { width: 46; height: 1fr; }
     .compact #iter-table { width: 36; }
-    #iter-scroll { width: 1fr; border-left: solid $primary-darken-2; }
+    #iter-scroll { width: 1fr; border-left: solid #33406b; }
     ConfirmScreen, NewRunScreen, ReplayScreen { align: center middle; }
-    #dialog { width: 110; max-width: 96%; height: auto; max-height: 96%; overflow-y: auto; border: thick $primary;
+    #dialog { width: 110; max-width: 96%; height: auto; max-height: 96%; overflow-y: auto; border: round $accent;
               background: $surface; padding: 1 2; }
     #dialog.small { width: 72; }
     #form { grid-size: 4; grid-columns: 15 1fr 15 1fr; grid-rows: 3; height: auto; margin: 1 0; }
@@ -282,6 +289,7 @@ class RtlflowApp(App):
         Binding("x", "stop_run", "Stop run"),
         Binding("e", "edit", "Open RTL"),
         Binding("z", "zoom", "Zoom"),
+        Binding("f", "follow", "Follow"),
         Binding("b", "toggle_left", "Runs", show=False),
         Binding("t", "focus_tasks", "Tasks", show=False),
         Binding("r", "reload", "Reload"),
@@ -298,8 +306,16 @@ class RtlflowApp(App):
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self) -> None:
+    def __init__(self, follow: bool = False) -> None:
         super().__init__()
+        self.register_theme(look.THEME)
+        self.theme = look.THEME.name
+        self.ansi_theme_dark = look.ANSI
+        self.follow = follow
+        self.seen: dict[str, Any] = {}               # what follow mode has already reacted to
+        self.scenes: list[tuple[str, float]] = []    # (tab, seconds) still to show
+        self.scene_until = 0.0
+        self.last_role: str | None = None            # of the newest LLM call of the task being run
         self.run_id: str | None = None
         self.run_dir: Path | None = None
         self.st: dict[str, Any] | None = None
@@ -319,10 +335,13 @@ class RtlflowApp(App):
         self.step_pin: int | None = None             # a row the user picked; None follows the last one
         self.compact = False
         self.want_run: str | None = None             # started here: select it as soon as it exists
+        self.fix_at = 0                              # line of the Iterations text where the fix starts
+        self.run_args: dict[str, Any] | None = None  # of run.json, read when first needed
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static(id="status")
+        yield Static(id="pipe")
         with Horizontal():
             with Vertical(id="left"):
                 yield DataTable(id="runs", cursor_type="row", zebra_stripes=True)
@@ -421,7 +440,13 @@ class RtlflowApp(App):
         self.call_from_thread(setattr, self, "dataset_idx", idx)
 
     # ------------------------------------------------------------ timers
+    def closing(self) -> bool:
+        """Timers can fire once more while the app quits and its widgets are already gone."""
+        return not self.query("#status")
+
     def tick(self) -> None:
+        if self.closing():
+            return
         self.probe()
         if self.want_run and state_mod.load(config.RUNS / self.want_run):
             run_id, self.want_run = self.want_run, None
@@ -437,6 +462,8 @@ class RtlflowApp(App):
                 self.render_vivado(self.st["tasks"][self.task_id])
 
     def slow_tick(self) -> None:
+        if self.closing():
+            return
         self.probe_host()
         self.refresh_runs()
 
@@ -451,12 +478,116 @@ class RtlflowApp(App):
         return self.replaying.get("now") or time.time() if self.is_replay() else time.time()
 
     def live_tick(self) -> None:
+        if self.closing():
+            return
         if self.is_replay() and self.run_dir:
             if live := data.live(self.run_dir):
                 self.replaying = live
                 self.render_status()
+        self.render_pipeline()
+        self.follow_run()
         if self.query_one("#detail", TabbedContent).active == "live":
             self.render_live()
+
+    # ------------------------------------------------------------ pipeline + follow mode
+    def active_calls(self) -> list[dict[str, Any]]:
+        return (self.replaying if self.is_replay() else self.poll).get("active") or []
+
+    def render_pipeline(self) -> None:
+        out = self.query_one("#pipe", Static)
+        t = self.st["tasks"].get(self.task_id) if self.st and self.task_id else None
+        if not self.st or not t:
+            out.update("")
+            return
+        role = None
+        if t["status"] == "running" and self.st.get("current") in (None, self.task_id):
+            calls = self.active_calls()
+            role = calls[0]["role"] if calls else None
+            if role:
+                self.last_role = role
+            elif self.last_role != "generator":  # between two reflector calls nothing is being simulated
+                role = self.last_role
+        called = bool(role or self.last_role or (t.get("llm") or {}).get("calls"))
+        if self.run_args is None:
+            self.run_args = replay.read_json(self.run_dir / "run.json").get("args") or {}
+        out.update(look.pipeline(t, role, called, lint=bool(t.get("lint")) or self.run_args.get("lint") == "on",
+                                 vivado=self.run_args.get("vivado") != "off", width=self.size.width - 2))
+
+    def action_follow(self) -> None:
+        self.follow = not self.follow
+        self.notify("following the run" if self.follow else "follow off")
+
+    def follow_run(self) -> None:
+        """Show what matters now: the specification, the model writing, each verdict, the RTL, Vivado."""
+        if not self.follow or not self.st or len(self.screen_stack) > 1 or not self.is_active() and not self.seen:
+            return
+        self.screen.add_class("no-left")
+        now = time.monotonic()
+        waiting = bool(self.scenes) or now < self.scene_until
+        tasks = self.st["tasks"]
+        current = self.st.get("current") or next(
+            (tid for tid, t in tasks.items() if (t.get("vivado") or {}).get("status") == "running"), self.task_id)
+        if current != self.task_id and not waiting:
+            self.query_one("#tasks", DataTable).move_cursor(row=list(tasks).index(current), animate=False)
+            return
+        t = tasks.get(self.task_id)
+        if not t:
+            return
+        its, lints, viv = t.get("iterations") or [], t.get("lint") or [], (t.get("vivado") or {}).get("status")
+        sims = [s for s in self.steps if s.is_sim]
+        new = {"task": self.task_id, "status": t["status"], "its": len(its), "lints": len(lints), "viv": viv,
+               "why": len(its) if sims and story.reflection(sims[-1])[1] else 0}
+        old, self.seen = self.seen, new
+        scenes: list[tuple[str, float]] = []
+        if old.get("task") != new["task"] or old["status"] == "queued" != t["status"]:
+            scenes = [("spec", 6.5)] if t["status"] == "running" and not its else []
+        elif new["its"] > old["its"]:
+            scenes = [("iters", 9)] if its[-1]["verdict"] == "FAIL" else [("iters", 10), ("rtl", 9)]
+        elif new["why"] > old["why"] and its[-1]["verdict"] == "FAIL":
+            scenes = [("why", 16)]
+        elif new["lints"] > old["lints"] and lints[-1]["status"] == "BLOCK":
+            scenes = [("iters", 8)]
+        elif new["viv"] != old["viv"] and viv == "done" and not waiting:
+            scenes = [("viv", 10)]
+        if scenes:
+            self.scenes, self.scene_until = scenes, 0.0
+        if now < self.scene_until:
+            return
+        if self.scenes:
+            pane, seconds = self.scenes.pop(0)
+            if self.is_replay() and (self.replaying.get("speed") or 1) >= 5:
+                seconds /= 2
+            self.scene_until = now + seconds
+            self.show_tab("iters" if pane == "why" else pane)
+            self.pan(pane, seconds)
+        elif t["status"] != "running" or self.is_writing():  # stay while the model is only reading its prompt
+            self.show_tab("live" if t["status"] == "running" else "spec" if t["status"] == "queued" else "viv" if viv not in (None, "pending", "skipped")
+                          else "iters")
+
+    def is_writing(self) -> bool:
+        calls = self.active_calls()
+        stem = self.run_dir / "llm" / calls[0]["id"] if calls and self.run_dir else None
+        return bool(stem) and any(Path(f"{stem}.{kind}.txt").exists() for kind in ("reasoning", "content"))
+
+    def show_tab(self, pane: str) -> None:
+        detail = self.query_one("#detail", TabbedContent)
+        if detail.active == pane:
+            self.render_detail(force=True)
+        detail.active = pane
+
+    def pan(self, pane: str, seconds: float) -> None:
+        """Scroll slowly through a pane that is longer than the screen while it is shown; "why": to the fix."""
+        scroll = self.query_one("#iter-scroll" if pane in ("iters", "why") else f"#{pane} VerticalScroll", VerticalScroll)
+        scroll.scroll_home(animate=False)
+        if pane == "viv":  # the numbers are at the top
+            return
+
+        def start() -> None:
+            rest = min(scroll.max_scroll_y, self.fix_at if pane == "why" else 2 * scroll.size.height)
+            if rest > 0:
+                scroll.scroll_to(y=rest, duration=seconds * 0.45, easing="in_out_cubic")
+
+        self.set_timer(seconds * 0.35, start)
 
     # ------------------------------------------------------------ runs
     def refresh_runs(self) -> None:
@@ -490,7 +621,7 @@ class RtlflowApp(App):
 
     def _run_cells(self, r: data.RunInfo) -> tuple[Any, ...]:
         recorded = r.run_id.removeprefix(replay.PREFIX)
-        when = "⟲" if replay.is_replay(r.run_id) else recorded[4:13].replace("-", " ")  # MMDD HHMM
+        when = "▶" if replay.is_replay(r.run_id) else recorded[4:13].replace("-", " ")  # MMDD HHMM
         if self.compact:
             when = when[:4]
         label = f"{when}  {recorded[16:]}"  # cid-name
@@ -515,7 +646,8 @@ class RtlflowApp(App):
         self.task_id, self.detail_key, self.task_rows = None, None, {}
         self.events_offset, self.last_llm = 0, None
         self.replaying, self.live_call = {}, None
-        self.step_pin = None
+        self.step_pin, self.last_role, self.run_args = None, None, None
+        self.seen, self.scenes, self.scene_until = {}, [], 0.0
         self.query_one("#tasks", DataTable).clear()
         self.query_one("#event-log", RichLog).clear()
         self.reload_state()
@@ -635,7 +767,7 @@ class RtlflowApp(App):
     def task_highlighted(self, event: DataTable.RowHighlighted) -> None:
         tid = self._cursor_key(event.data_table)  # not event.row_key, see run_highlighted
         if tid and tid != self.task_id and self.st and tid in self.st["tasks"]:
-            self.task_id, self.step_pin = tid, None
+            self.task_id, self.step_pin, self.last_role = tid, None, None
             self.name_task()
             self.render_detail(force=True)
 
@@ -687,7 +819,7 @@ class RtlflowApp(App):
             out.update(Text("specification not found in the run's dataset", style="grey50"))
             return
         prompt, files = found
-        out.update(Group(Markdown(prompt, code_theme="ansi_dark"), *rtl_parts(files)))
+        out.update(Group(Markdown(look.draw_waves(prompt), code_theme="ansi_dark"), *rtl_parts(files)))
 
     def render_iterations(self, t: dict[str, Any]) -> None:
         assert self.st and self.task_id
@@ -712,13 +844,16 @@ class RtlflowApp(App):
         i = len(self.steps) - 1 if self.step_pin is None else min(self.step_pin, len(self.steps) - 1)
         s = self.steps[i]
         parts: list[Any] = []
+        self.fix_at = 0
         if s.is_sim:
-            parts.append(failure_text(self._failure(s)))
+            parts += [failure_panel(self._failure(s)), Text()]
             error, guidance = story.reflection(s)
             if s.verdict == "FAIL" and error:
-                parts += [Rule("reflector: the cause", style="yellow"), Markdown(error, code_theme="ansi_dark"), Text()]
+                parts += [look.boxed(Markdown(error, code_theme="ansi_dark"), "reflector: the cause", look.AMBER), Text()]
             if s.verdict == "FAIL" and guidance:
-                parts += [Rule("reflector: the fix", style="yellow"), Markdown(guidance, code_theme="ansi_dark"), Text()]
+                options = self.console.options.update_width(max(20, out.content_size.width))
+                self.fix_at = sum(len(self.console.render_lines(p, options)) for p in parts)
+                parts += [look.boxed(Markdown(guidance, code_theme="ansi_dark"), "reflector: the fix", look.CYAN), Text()]
         else:
             parts += self._lint_parts(s.lint_dir)
         before = story.previous(self.steps, i)
@@ -758,15 +893,15 @@ class RtlflowApp(App):
         if not lt or lint_dir is None:
             return []
         iter_dir = lint_dir.parents[1]
-        parts: list[Any] = [Text.assemble((f"lint: {iter_dir.name} {lint_dir.name}  ", "bold"),
-                                          (lt["status"].upper(), LINT_STYLE.get(lt["status"].upper(), "")),
-                                          (f"  {lt['n_blocking']} blocking · {lt['n_advisory']} advisory", "grey62"))]
+        parts: list[Any] = [Text(f"{lt['n_blocking']} blocking · {lt['n_advisory']} advisory", "grey62")]
         for d in sorted(lt.get("diags", []), key=lambda d: not d.get("blocking"))[:30]:
             loc = f"{d['file']}:{d['line']}" if d.get("file") and d.get("line") else (d.get("file") or "-")
             parts.append(Text.assemble(("✘ " if d.get("blocking") else "· ", "red" if d.get("blocking") else "grey50"),
                                        (f"{d['tool']} ", "grey62"), (f"{d.get('code') or d['severity']} ", "bold"),
                                        f"{loc}: {d['message']}"))
-        return parts
+        status = lt["status"].upper()
+        colour = {"CLEAN": look.GREEN, "WARN": look.AMBER, "BLOCK": look.RED}.get(status, look.DIM)
+        return [look.boxed(Group(*parts), f"lint {status}  {iter_dir.name} {lint_dir.name}", colour), Text()]
 
     def render_sim(self) -> None:
         assert self.st and self.task_id
@@ -781,9 +916,9 @@ class RtlflowApp(App):
             it, text = data.latest_report(self.st, self.task_id)
         parts: list[Any] = []
         if text and it is not None:
-            parts += [Text(f"simulation: {it.parent.name} {it.name}", style="bold"), failure_text(story.failure(text))]
+            parts += [Text(f"simulation: {it.parent.name} {it.name}", style="bold"), failure_panel(story.failure(text)), Text()]
         if lint := self._lint_parts(lint_dir):
-            parts += [*lint, Text()]
+            parts += lint
         if text:
             parts += [Rule("evaluator report", style="grey50"), Text(story.readable_report(text))]
         out.update(Group(*parts) if parts else Text("no lint or evaluator report yet", style="grey50"))
@@ -795,8 +930,11 @@ class RtlflowApp(App):
             out.update(Text(f"vivado: {v.get('status', 'pending')}", style="grey50"))
             return
         if v.get("status") == "running":
-            el = self.now() - (v.get("started") or self.now())
-            out.update(Text(f"vivado running {v.get('top')}  {el / 60:.1f} min", style="cyan"))
+            el = max(0, self.now() - (v.get("started") or self.now()))
+            out.update(Group(look.tile("elapsed", f"{int(el) // 60}:{int(el) % 60:02d}", "min", look.CYAN), Text(),
+                             Text.assemble(("Vivado is implementing ", "grey62"), (str(v.get("top")), "bold cyan"),
+                                           ("   synthesis ▸ optimisation ▸ placement ▸ routing ▸ timing", "grey62"),
+                                           justify="center")))
             return
         g = Table.grid(padding=(0, 2))
         g.add_column(style="grey62")
@@ -805,11 +943,10 @@ class RtlflowApp(App):
         g.add_row("top", f"{v.get('top')}  ({'combinational, virtual clock' if v.get('combinational') else 'clocks: ' + ', '.join(v.get('clocks', []))})")
         g.add_row("flow", f"{v.get('mode')} · {v.get('part')} @ {v.get('clock_ns')} ns · {v.get('seconds')} s"
                   + ("  [cached]" if v.get("cached") else ""))
-        g.add_row("util", "  ".join(f"{k.upper()} {util[k]:g}" for k in ("lut", "ff", "carry8", "dsp", "bram", "uram")
-                                    if k in util))
-        g.add_row("timing", f"WNS {timing.get('wns')}  TNS {timing.get('tns')}  WHS {timing.get('whs')}  "
-                  f"THS {timing.get('ths')}  route {v.get('route')}")
-        g.add_row("Fmax", f"{v.get('fmax_mhz')} MHz (path delay)" + ("  MET" if v.get("met") else "  NOT MET"))
+        g.add_row("util", "  ".join(f"{k.upper()} {util[k]:g}" for k in ("carry8", "dsp", "bram", "uram") if k in util))
+        g.add_row("timing", Text.assemble(("✔ MET" if v.get("met") else "✘ NOT MET", "bold green" if v.get("met") else "bold red"),
+                  f"  TNS {timing.get('tns')}  WHS {timing.get('whs')}  THS {timing.get('ths')}  route {v.get('route')}"
+                  "  (Fmax from path delay)"))
         lint = v.get("lint") or {}
         g.add_row("lint", f"{lint.get('warnings', '–')} warnings " + " ".join(f"{k}×{n}" for k, n in
                                                                             (lint.get("codes") or {}).items()))
@@ -818,7 +955,7 @@ class RtlflowApp(App):
             g.add_row("messages", Text("\n".join(v["errors"]), style="red"))
         crit = data.vivado_report(t, "critical_paths.rpt")
         start = crit.find("Slack")
-        out.update(Group(g, Rule("critical path", style="grey50"),
+        out.update(Group(look.vivado_tiles(v), g, Rule("critical path", style="grey50"),
                          Text(crit[start:start + 6000] if start >= 0 else crit[:6000] or "(no report)")))
 
     def render_live(self) -> None:
@@ -827,7 +964,7 @@ class RtlflowApp(App):
         if not self.st or not self.run_dir:
             head_w.update(Text("no run selected", style="grey50"))
             return
-        active = (self.replaying if self.is_replay() else self.poll).get("active") or []
+        active = self.active_calls()
         llama = self.poll.get("llama") or {}
         if active:
             call = active[0]
@@ -837,7 +974,8 @@ class RtlflowApp(App):
             else:
                 decoded, tps = (llama.get("decoded") or 0) if llama.get("busy") else None, llama.get("tps")
             head = Text.assemble((f"{role} ", "bold yellow"), ("" if self.compact else f"{cid}  ", "grey50"), f"{call.get('elapsed', 0):.0f} s",
-                                 f"  · {decoded} tok" if decoded is not None else "  · prefill",
+                                 f"  · {decoded} tok" if decoded is not None else
+                                 "" if self.is_writing() else "  · reading its prompt",
                                  f"  · {tps:.1f} t/s" if tps and decoded is not None else "",
                                  ("  thinking" if call.get("thinking") else "", "grey50"))
         elif self.last_llm:
@@ -852,13 +990,19 @@ class RtlflowApp(App):
         if self.st.get("current") and not self.compact:
             head.append(f"   task {short_task(self.st['current'])}", style="cyan")
         head_w.update(head)
+        if active and not self.is_writing() and self.last_llm:
+            cid = self.last_llm["id"]  # keep the previous answer on screen until there is something new to read
         stem = self.run_dir / "llm" / cid
         reasoning = story.mask_paths(data.tail(Path(f"{stem}.reasoning.txt"), 2500))
         content = story.mask_paths(data.tail(Path(f"{stem}.content.txt"), 5000))
         parts: list[Any] = []
         if reasoning:
             parts += [Rule("thinking", style="grey35"), Text(reasoning, style="grey50 italic")]
-        parts += [Rule("answer", style="grey35"), Text(content or "…")]
+        if content or not reasoning:
+            parts += [Rule("answer", style="grey35"),
+                      Text("…") if not content else
+                      Syntax(content, "systemverilog", theme="ansi_dark", word_wrap=True) if "generator" in cid else
+                      Markdown(content, code_theme="ansi_dark")]
         scroll = self.query_one("#live-scroll", VerticalScroll)
         follow = cid != self.live_call or scroll.scroll_y >= scroll.max_scroll_y - 2
         self.live_call = cid
@@ -928,6 +1072,7 @@ class RtlflowApp(App):
 
     # ------------------------------------------------------------ actions
     def action_tab(self, pane: str) -> None:
+        self.follow = False  # the user took over
         self.query_one("#detail", TabbedContent).active = pane
         # Arrow keys then pick an iteration / scroll the text.
         target = {"iters": "#iter-table", "events": "#event-log"}.get(pane, f"#{pane} VerticalScroll")
@@ -1010,6 +1155,6 @@ class RtlflowApp(App):
             subprocess.run([editor, *map(str, files)], check=False)
 
 
-def main() -> int:
-    RtlflowApp().run()
+def main(argv: list[str] | None = None) -> int:
+    RtlflowApp(follow="--follow" in (argv or [])).run()
     return 0

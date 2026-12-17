@@ -15,6 +15,7 @@ Textual TUI.
 | P2 | Textual TUI | working |
 | P2.5 | lint stage before simulation, lint-fix loop on the generator | working |
 | P2.6 | replay of finished runs, spec tab, step-by-step iterations | working |
+| P2.7 | pipeline strip, follow mode, one-take video tools (`video/`) | working |
 | P3 | own designs + PPA feedback loop | – |
 
 ## Setup
@@ -65,6 +66,19 @@ appear when they did, Vivado finishes when it did. No model, simulator or Vivado
 written to `runs/replay-<run>/` (overwritten by the next replay of that run) and the status
 line says `REPLAY`, the speed and the recording date. `+`/`-` change the speed (1-100×),
 space pauses, `x` stops. All times shown are the recorded ones; only idle gaps are cut.
+
+## Filming a run
+
+```sh
+rtlflow tui --follow              # or f: tabs change by themselves as the run goes on
+.venv/bin/python video/edit.py plan RAW.mp4 <run> --zero <s> -o cut.json    # speeds and captions, from events.jsonl
+.venv/bin/python video/edit.py render cut.json -o final.mp4                 # 1080p with title, captions, end card
+```
+
+Film one take from before `n` (New run) until Vivado's results are on screen; any recorder will do. `--zero` is the
+second of the recording at which the run started (the window's title bar has a clock; `run_start` in `events.jsonl` has
+the time). `cut.json` is meant to be corrected by hand. `video/capture.py <run> --task <id> -o RAW.mp4` films a replay
+without a screen and needs no `--zero`. Needs ffmpeg, rsvg-convert, chromium and Noto Sans CJK TC.
 
 ## Run
 
