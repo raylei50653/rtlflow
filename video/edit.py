@@ -415,8 +415,8 @@ th {{ font-size: 28px; color: #6d6652; border-bottom: 3px solid #{INK}; }}
 th small {{ display: block; font-size: 22px; font-weight: 400; }}
 td:first-child, th:first-child {{ text-align: left; font-weight: 700; }}
 td small {{ font-size: 24px; font-weight: 400; color: #6d6652; margin-left: 10px; }}
-td:nth-child(3) {{ font-weight: 700; color: #{INK}; }}
-td:nth-child(4) {{ color: #2f7d5b; font-weight: 700; }}
+td:last-child {{ font-weight: 700; color: #{INK}; }}
+td:nth-child(4) {{ color: #2f7d5b; }}
 tr.fom td {{ border-bottom: 0; background: #ece3cc; }}
 .stats {{ display: flex; justify-content: center; gap: 32px; }}
 .stats div {{ width: 350px; padding: 32px 0 28px; border-radius: 10px; background: #fffdf8; border: 1.5px solid #d9cdb0;
@@ -476,7 +476,7 @@ def cards(work: Path, plan: dict[str, Any]) -> dict[str, list[Path]]:
         rows = "".join(f"<tr class='{'fom' if r[0].startswith('FOM') else ''}'><td>{e(r[0])}<small>{e(r[1])}</small></td>"
                        + "".join(f"<td>{e(c)}</td>" for c in r[2:]) + "</tr>" for r in p["rows"])
         pages["ppa"] = [f"{bg}<h2 class='c' style='top:80px'>{e(p['line'])}</h2><p class='c sub' style='top:175px'>{e(p['sub'])}</p>",
-                        f"<div class='c' style='top:260px'><table><tr><th></th>{head}</tr>{rows}</table></div>",
+                        f"<div class='c' style='top:260px'><table>{f'<tr><th></th>{head}</tr>' if head else ''}{rows}</table></div>",
                         "<div class='c foot' style='top:890px;font-size:25px;line-height:1.6'>"
                         + "<br>".join(map(e, p["foot"])) + "</div>"]
     return {k: [shoot(b, CARD_CSS, work / f"{k}{i}.png") for i, b in enumerate(v)] for k, v in pages.items()}
