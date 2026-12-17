@@ -982,7 +982,8 @@ class RtlflowApp(App):
             cid, role = self.last_llm["id"], self.last_llm["role"]
             e = self.last_llm
             head = Text.assemble((f"{role} ", "bold"), (f"{cid}  (finished)  ", "grey50"),
-                                 f"{e.get('completion_tokens')} tok · {e.get('decode_tps')} t/s · {e.get('seconds')} s")
+                                 f"{e['completion_tokens']} tok · {e.get('decode_tps')} t/s · " if e.get("completion_tokens") else "",
+                                 f"{e.get('seconds')} s")
         else:
             head_w.update(Text("no LLM call yet", style="grey50"))
             out.update("")

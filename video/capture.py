@@ -34,18 +34,24 @@ from textual.widgets import Button, DataTable, Input, Select
 
 HOME_S = 4       # seconds of the idle start screen
 CELL = 12.2     # width of one character in Textual's SVG
-FONTS = [("Cascadia Mono", 0.5859, Path("/mnt/c/Windows/Fonts/CascadiaMono.ttf")),  # what Windows Terminal uses
-         ("DejaVu Sans Mono", 0.602, None)]
-FONT, ADVANCE, FONT_FILE = next(f for f in FONTS if f[2] is None or f[2].exists())
+WIN = Path("/mnt/c")
+FONTS = [  # (family, width of a character in em, files); the first one found is used
+    ("JetBrainsMonoNL Nerd Font Mono", 0.6, sorted(WIN.glob(
+        "Users/*/AppData/Local/Microsoft/Windows/Fonts/JetBrainsMonoNLNerdFontMono-*.ttf"))),
+    ("Cascadia Mono", 0.5859, sorted(WIN.glob("Windows/Fonts/CascadiaMono.ttf"))),
+    ("DejaVu Sans Mono", 0.602, [None])]
+FONT, ADVANCE, FONT_FILES = next(f for f in FONTS if f[2])
 TEXT_RE = re.compile(r'<text class="(t-r\d+)" x="([\d.]+)" y="([\d.]+)"[^>]*?( clip-path="[^"]*")>([^<]*)</text>')
 
 
 def font_env(work: Path) -> dict[str, str]:
     """Let rsvg-convert see the Windows font without installing it."""
-    if FONT_FILE is None:
+    if FONT_FILES == [None]:
         return dict(os.environ)
     (work / "fonts").mkdir(exist_ok=True)
-    shutil.copy(FONT_FILE, work / "fonts")
+    for f in FONT_FILES:
+        if re.search(r"-(Regular|Bold|Italic|BoldItalic)\.|CascadiaMono", f.name):
+            shutil.copy(f, work / "fonts")
     conf = work / "fonts.conf"
     conf.write_text(f'<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig>'
                     f'<include>/etc/fonts/fonts.conf</include><dir>{work / "fonts"}</dir></fontconfig>')
@@ -184,7 +190,7 @@ def main() -> int:
     p.add_argument("--task")
     p.add_argument("--speed", type=float, default=1)
     p.add_argument("--size", default="120x34")
-    p.add_argument("--width", type=int, default=1640, help="video width in pixels")
+    p.add_argument("--width", type=int, default=1560, help="video width in pixels")
     p.add_argument("--tail", type=float, default=12, help="seconds filmed after the run has ended")
     p.add_argument("--frames", type=Path, help="keep the frames here")
     p.add_argument("-o", "--output", type=Path, required=True)

@@ -18,19 +18,24 @@ import concurrent.futures as cf
 import html
 import json
 import math
+import platform
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from rtlflow import events, replay
+from rtlflow import config, events, replay
 from rtlflow import state as state_mod
 from rtlflow.__main__ import _run_dir
 from rtlflow.tui import data, story
 
 W, H, FPS = 1920, 1080, 30
-BOX = (1640, 928, 24)  # largest window size and its distance from the top
+BOX = (1560, 884, 66)  # largest size of the recording and its distance from the top
+BAR = 40               # height of the window's title bar, above the recording
+WIN_FONTS = "file:///mnt/c/Windows/Fonts"
+PAPER, INK = "f6f1e6", "1f3a5f"  # background, and the colour of titles and progress
+COMMAND = ".venv/bin/rtlflow tui --follow"
 TITLE_S, END_S = 8, 9  # seconds
 CHAPTERS = ["規格", "生成", "驗證", "分析", "修正", "實作"]
 
@@ -91,6 +96,8 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
     model = data.model_name(gguf) or "本機模型"
     quant = re.search(r"\bI?Q\d", gguf)
     gpu, computer = hardware()
+    release = platform.freedesktop_os_release().get("NAME", "Linux")
+    wsl = "WSL2" in platform.release()
     facts = [f"{model}（{quant[0]} 量化）" if quant else model, "llama.cpp", *([gpu] if gpu else [])]
 
     marks: list[tuple[float, float, float, int, str, str]] = []   # start, end, rate, chapter, caption, note
@@ -181,9 +188,14 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
     v, llm = task.get("vivado") or {}, task.get("llm") or {}
     wall = (replay.read_json(run_dir / "live.json").get("length") or (st.get("ended") or 0) - (st.get("started") or 0))
     return {
-        "raw": str(raw.resolve()), "run": run_dir.name, "crop": None,
-        "title": {"name": "rtlflow", "line": "本機 LLM 自動撰寫、驗證並實作 RTL", "foot": "期末報告",
-                  "badges": ["本機部署，不依賴雲端", f"模型 {facts[0]}", " · ".join(facts[1:])]},
+        "raw": str(raw.resolve()), "run": run_dir.name, "crop": None, "tab": COMMAND.split()[0],
+        "shell": {"caption": "在終端機啟動 rtlflow", "note": (f"Windows 上的 WSL2（{release}）" if wsl else release)
+                  + "，全程在本機執行，不依賴雲端", "lines": [
+            {"tab": "~", "cwd": "~", "type": f"cd {config.ROOT.relative_to(Path.home())}"},
+            {"tab": f"..{str(Path('~') / config.ROOT.relative_to(Path.home()))[-13:]}", "cwd": config.ROOT.name,
+             "branch": "demo-prep", "type": COMMAND, "wait": 0.6}]},
+        "title": {"name": "rtlflow", "line": "本機 LLM 自動撰寫、驗證並實作 RTL", "over": "期末報告", "foot": "",
+                  "facts": [["執行環境", f"本機{' WSL2 ' if wsl else ''}部署，不依賴雲端"], ["使用模型", facts[0]], ["推論與硬體", " · ".join(facts[1:])]]},
         "segments": segs,
         "end": {"line": "從規格到時序達標，全程在一台" + computer + "上自動完成",
                 "stats": [[str(len(task.get("iterations") or [])), "版 RTL"], [f"{wall / 60:.1f}", "分鐘，實際總時間"],
@@ -194,12 +206,10 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
 
 # ---------------------------------------------------------------- pictures
 
-CSS = """
-* { margin: 0; box-sizing: border-box; }
-body { width: 1920px; height: 1080px; font-family: 'Noto Sans CJK TC'; color: #e8edfa; overflow: hidden; }
-.bg { position: absolute; inset: 0; background:
-      radial-gradient(1100px 700px at 12% -10%, #23366e 0%, transparent 65%),
-      radial-gradient(1000px 800px at 100% 110%, #143f4c 0%, transparent 60%), #070b17; }
+CSS = f"""
+* {{ margin: 0; box-sizing: border-box; }}
+body {{ width: 1920px; height: 1080px; font-family: 'Noto Sans CJK TC'; color: #26303d; overflow: hidden; }}
+.bg {{ position: absolute; inset: 0; background: #{PAPER}; }}
 """
 
 
@@ -213,14 +223,84 @@ def shoot(body: str, css: str, out: Path) -> Path:
     return out
 
 
-def frame(out: Path, x: int, y: int, w: int, h: int) -> Path:
-    """The background with a rounded hole where the recording shows through."""
+ARCH = ("<svg viewBox='0 0 24 24'><path fill='#1793d1' d='M11.39.605C10.376 3.092 9.764 4.72 8.635 7.132c.693.734 1.543 1.589 "
+        "2.923 2.554-1.484-.61-2.496-1.224-3.252-1.86C6.86 10.842 4.596 15.138 0 23.395c3.612-2.085 6.412-3.37 9.021-3.862a6.61 "
+        "6.61 0 01-.171-1.547l.003-.115c.058-2.315 1.261-4.095 2.687-3.973 1.426.12 2.534 2.096 2.478 4.409a6.52 6.52 0 "
+        "01-.146 1.243c2.58.505 5.352 1.787 8.914 3.844-.702-1.293-1.33-2.459-1.929-3.57-.943-.73-1.926-1.682-3.933-2.713 "
+        "1.38.359 2.367.772 3.137 1.234-6.09-11.334-6.582-12.84-8.67-17.74z'/></svg>")
+
+
+def icon(path: str) -> str:
+    return f"<svg viewBox='0 0 12 12' fill='none' stroke='#fff' stroke-width='1.1'><path d='{path}'/></svg>"
+
+
+def frame(out: Path, x: int, y: int, w: int, h: int, tab: str) -> Path:
+    """Paper, and on it a Windows Terminal window with a hole where the recording shows through."""
+    r = 10
+    path = f"M{x} {y}H{x + w}V{y + h - r}a{r} {r} 0 0 1 -{r} {r}H{x + r}a{r} {r} 0 0 1 -{r} -{r}Z"
     hole = (f"url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='{W}' height='{H}'>"
-            f"<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='14'/></svg>\")")
-    return shoot(f"<div class='bg'></div><div class='rim'></div>", f"""
-        .bg {{ mask: linear-gradient(#000 0 0), {hole}; mask-composite: exclude; }}
-        .rim {{ position: absolute; left: {x - 1}px; top: {y - 1}px; width: {w + 2}px; height: {h + 2}px;
-                border: 2px solid #3a4c86; border-radius: 15px; }}""", out)
+            f"<path d='{path}'/></svg>\")")
+    cross = icon("M1 1L11 11M11 1L1 11")
+    bar = (f"<div class='tab'>{ARCH}<span>{html.escape(tab)}</span>{cross}</div>{icon('M6 0V12M0 6H12')}<u></u>"
+           f"{icon('M1 4L6 9L11 4')}<s></s>{icon('M0 6H12')}{icon('M1 3H9V11H1ZM3 3V1H11V9H9')}{cross}")
+    return shoot(f"<div class='all'><div class='bg'></div><div class='win'></div><div class='top'>{bar}</div>"
+                 "<div class='track'></div></div>", f"""
+        @font-face {{ font-family: SegoeSb; src: url({WIN_FONTS}/seguisb.ttf); }}
+        .all {{ position: absolute; inset: 0; mask: linear-gradient(#000 0 0), {hole}; mask-composite: exclude; }}
+        .win {{ position: absolute; left: {x}px; top: {y - BAR}px; width: {w}px; height: {h + BAR}px; border-radius: {r}px;
+                box-shadow: 0 0 0 1px #4a4a4a, 0 18px 44px #3b2f1a5a, 0 4px 12px #3b2f1a40; }}
+        .top {{ position: absolute; left: {x}px; top: {y - BAR}px; width: {w}px; height: {BAR}px; background: #2e2e2e;
+                border-radius: {r}px {r}px 0 0; display: flex; align-items: center; padding: 0 22px 0 10px; }}
+        .top > svg {{ width: 13px; height: 13px; margin: 0 14px; }}
+        .top u {{ width: 1px; height: 24px; background: #454545; }}
+        .top s {{ flex: 1; }}
+        .top s ~ svg {{ margin: 0 0 0 42px; }}
+        .tab {{ align-self: flex-end; width: 300px; height: {BAR - 4}px; margin-right: 8px; padding: 0 16px 0 12px;
+                background: #1f1f1f; border-radius: 8px 8px 0 0; display: flex; align-items: center; gap: 12px; }}
+        .tab svg:first-child {{ width: 18px; height: 18px; }}
+        .tab svg:last-child {{ width: 11px; height: 11px; }}
+        .tab span {{ flex: 1; font: 15.5px SegoeSb, 'Noto Sans CJK TC'; color: #fff; white-space: nowrap; overflow: hidden; }}
+        .track {{ position: absolute; left: 0; right: 0; bottom: 0; height: 6px; background: #e3dac6; }}""", out)
+
+
+def shell_clips(work: Path, lines: list[dict[str, Any]], w: int, h: int) -> list[tuple[Path, float]]:
+    """Commands being typed at a zsh prompt, one clip per line; the last one ends on the empty line after Enter."""
+    e = html.escape
+    face = "".join(f"@font-face {{ font-family: Term; src: url('{f.as_uri()}'); }}" for f in Path("/mnt/c").glob(
+        "Users/*/AppData/Local/Microsoft/Windows/Fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf"))
+    css = f"""{face}
+        body {{ background: #1f1f1f; }}
+        pre {{ font: {w / 120 / 0.6:.3f}px/{h / 34:.3f}px Term, 'Cascadia Mono', monospace; color: #ccc; padding: 10px 12px; }}
+        .g {{ color: #23d18b; }} .c {{ color: #29b8db; }} .b {{ color: #3b8eea; }} .r {{ color: #f14c4c; }}
+        .cur {{ border-left: 2px solid #fff; margin-right: -2px; }}"""
+
+    def prompt(line: dict[str, Any]) -> str:
+        git = f" <span class=b>git:(</span><span class=r>{e(line['branch'])}</span><span class=b>)</span>" if line.get("branch") else ""
+        return f"<span class=g>➜</span>  <span class=c>{e(line['cwd'])}</span>{git} "
+
+    cur, jobs, shots = "<span class=cur></span>", [], []
+    above = ""
+    for n, line in enumerate(lines):
+        text, frames = line["type"], []
+        for k in range(len(text) + 1):
+            pause = line.get("wait", 0.8) if k == 0 else 0.55 if k == len(text) else 0.045 + 0.02 * ((k * 7) % 4)
+            frames.append((above + prompt(line) + e(text[:k]) + cur, pause))
+        above += prompt(line) + e(text) + "\n"
+        if n == len(lines) - 1:
+            frames.append((above + cur, 0.5))
+        shots.append([(work / f"sh{n}_{k:03d}.png", pause) for k, (_, pause) in enumerate(frames)])
+        jobs += [(f"<pre>{body}</pre>", path) for (body, _), (path, _) in zip(frames, shots[-1])]
+    with cf.ThreadPoolExecutor(10) as ex:
+        list(ex.map(lambda j: shoot(j[0], css, j[1]), jobs))
+    out = []
+    for n, frames in enumerate(shots):
+        lst, clip = work / f"sh{n}.txt", work / f"sh{n}.mp4"
+        lst.write_text("".join(f"file '{f}'\nduration {d:.3f}\n" for f, d in frames) + f"file '{frames[-1][0]}'\n")
+        d = sum(d for _, d in frames)
+        ff("-f", "concat", "-safe", "0", "-i", str(lst), "-vf", f"crop={w}:{h}:0:0,fps={FPS}", "-t", f"{d:.3f}",
+           "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(clip))
+        out.append((clip, d))
+    return out
 
 
 def caption(out: Path, s: dict[str, Any], x: int, y: int, w: int) -> Path:
@@ -230,37 +310,41 @@ def caption(out: Path, s: dict[str, Any], x: int, y: int, w: int) -> Path:
     fast = f"<b class='fast'>▶▶ {s['speed']:g}×</b>" if s["speed"] >= 2 else ""
     return shoot(f"<div class='bar'><div class='say'><p>{e(s['caption'])}</p><small>{e(s['note'])}</small></div>"
                  f"{fast}<div class='steps'>{steps}</div></div>", f"""
-        .bar {{ position: absolute; left: {x}px; width: {w}px; top: {y}px; height: {H - y - 8}px; display: flex;
+        .bar {{ position: absolute; left: {x}px; width: {w}px; top: {y}px; height: {H - y - 12}px; display: flex;
                 align-items: center; gap: 28px; }}
         .say {{ flex: 1; min-width: 0; }}
-        .say p {{ font-size: 38px; font-weight: 700; line-height: 1.3; white-space: nowrap; }}
-        .say small {{ display: block; font-size: 25px; color: #a9b9e4; white-space: nowrap; overflow: hidden;
-                      text-overflow: ellipsis; min-height: 32px; }}
-        .fast {{ font-size: 32px; color: #070b17; background: #ffc857; border-radius: 10px; padding: 4px 18px; }}
+        .say p {{ font-size: 38px; font-weight: 700; line-height: 1.3; white-space: nowrap; color: #{INK}; }}
+        .say small {{ display: block; font-size: 25px; color: #5d6470; white-space: nowrap; overflow: hidden;
+                      text-overflow: ellipsis; min-height: 36px; }}
+        .fast {{ font-size: 30px; color: #fff; background: #c2702a; border-radius: 8px; padding: 4px 18px; }}
         .steps {{ display: flex; gap: 8px; }}
-        .steps i {{ font-style: normal; font-size: 22px; padding: 5px 14px; border-radius: 99px; color: #66759f;
-                    border: 1.5px solid #2c3a68; }}
-        .steps .was {{ color: #42d392; border-color: #23694f; }}
-        .steps .on {{ color: #070b17; background: #3ddbd9; border-color: #3ddbd9; font-weight: 700; }}""", out)
+        .steps i {{ font-style: normal; font-size: 22px; padding: 5px 14px; border-radius: 6px; color: #a0987f;
+                    border: 1.5px solid #ddd3bb; }}
+        .steps .was {{ color: #2f7d5b; border-color: #a9cdb9; }}
+        .steps .on {{ color: #fff; background: #{INK}; border-color: #{INK}; font-weight: 700; }}""", out)
 
 
-CARD_CSS = """
-.c { position: absolute; left: 0; right: 0; text-align: center; }
-h1 { font: 700 190px 'Cascadia Mono', 'Adwaita Mono', monospace; letter-spacing: -6px;
-     background: linear-gradient(90deg, #5ea1ff, #3ddbd9); -webkit-background-clip: text; color: transparent; }
-h2 { font-size: 54px; font-weight: 500; }
-.foot { font-size: 30px; color: #8fa0cf; }
-.flow { display: flex; justify-content: center; align-items: center; gap: 14px; font-size: 32px; font-weight: 700; }
-.flow span { background: #14204a; border: 2px solid #3a4c86; border-radius: 14px; padding: 14px 30px; }
-.flow em { font-style: normal; color: #42d392; }
-.flow .last { background: #42d392; color: #070b17; border-color: #42d392; }
-.badges { display: flex; justify-content: center; gap: 20px; font-size: 32px; }
-.badges span { border: 2px solid #3a4c86; border-radius: 99px; padding: 12px 32px; color: #cfdaf7; background: #101a3a; }
-.badges .key { background: #3ddbd9; border-color: #3ddbd9; color: #070b17; font-weight: 700; }
-.stats { display: flex; justify-content: center; gap: 36px; }
-.stats div { width: 350px; padding: 34px 0 30px; border-radius: 22px; background: #101a3acc; border: 2px solid #2c3a68; }
-.stats b { display: block; font-size: 92px; line-height: 1.15; color: #3ddbd9; }
-.stats small { font-size: 28px; color: #b9c6ea; }
+CARD_CSS = f"""
+.c {{ position: absolute; left: 0; right: 0; text-align: center; }}
+h1 {{ font: 700 170px 'Cascadia Mono', 'Adwaita Mono', monospace; letter-spacing: -5px; color: #{INK}; }}
+h2 {{ font-family: 'Noto Serif CJK TC'; font-size: 56px; font-weight: 700; color: #26303d; }}
+.over {{ font-family: 'Noto Serif CJK TC'; font-size: 36px; color: #7a6a48; letter-spacing: 12px; text-indent: 12px; }}
+.foot {{ font-size: 30px; color: #6d6652; }}
+.rule {{ position: absolute; left: 810px; width: 300px; height: 3px; background: #c2702a; }}
+.facts {{ display: flex; justify-content: center; }}
+.facts div {{ padding: 4px 42px; border-left: 2px solid #d9cdb0; }}
+.facts div:first-child {{ border-left: 0; }}
+.facts small {{ display: block; font-size: 25px; color: #8a7d5e; margin-bottom: 4px; }}
+.facts b {{ font-size: 33px; font-weight: 700; color: #26303d; }}
+.flow {{ display: flex; justify-content: center; align-items: center; gap: 14px; font-size: 32px; font-weight: 700; }}
+.flow span {{ background: #fffdf8; border: 2px solid #{INK}; border-radius: 8px; padding: 12px 30px; color: #{INK}; }}
+.flow em {{ font-style: normal; color: #c2702a; }}
+.flow .last {{ background: #{INK}; color: #fff; }}
+.stats {{ display: flex; justify-content: center; gap: 32px; }}
+.stats div {{ width: 350px; padding: 32px 0 28px; border-radius: 10px; background: #fffdf8; border: 1.5px solid #d9cdb0;
+              border-top: 6px solid #{INK}; }}
+.stats b {{ display: block; font-size: 92px; line-height: 1.15; color: #{INK}; }}
+.stats small {{ font-size: 28px; color: #5d6470; }}
 """
 
 
@@ -270,20 +354,24 @@ def cards(work: Path, plan: dict[str, Any]) -> tuple[list[Path], list[Path]]:
     t, z = plan["title"], plan["end"]
     flow = "<em>→</em>".join(f"<span class='{'last' if i == 5 else ''}'>{c}</span>" for i, c in enumerate(CHAPTERS))
     stats = "".join(f"<div><b>{e(a)}</b><small>{e(b)}</small></div>" for a, b in z["stats"])
+    facts = "".join(f"<div><small>{e(a)}</small><b>{e(b)}</b></div>" for a, b in t["facts"])
     bg = "<div class='bg'></div>"
-    badges = "".join(f"<span class='{'key' if i == 0 else ''}'>{e(b)}</span>" for i, b in enumerate(t["badges"]))
-    title = [bg, f"<h1 class='c' style='top:150px'>{e(t['name'])}</h1>", f"<h2 class='c' style='top:420px'>{e(t['line'])}</h2>",
-             f"<div class='c badges' style='top:560px'>{badges}</div>",
-             f"<div class='c flow' style='top:735px'>{flow}</div>", f"<p class='c foot' style='top:925px'>{e(t['foot'])}</p>"]
-    end = [bg, f"<h2 class='c' style='top:230px;font-weight:700'>{e(z['line'])}</h2>",
-           f"<div class='c stats' style='top:420px'>{stats}</div>", f"<p class='c foot' style='top:810px'>{e(z['foot'])}</p>"]
+    title = [f"{bg}<p class='c over' style='top:130px'>{e(t['over'])}</p>",
+             f"<h1 class='c' style='top:205px'>{e(t['name'])}</h1>",
+             f"<h2 class='c' style='top:440px'>{e(t['line'])}</h2><div class='rule' style='top:560px'></div>",
+             f"<div class='c facts' style='top:610px'>{facts}</div>",
+             f"<div class='c flow' style='top:775px'>{flow}</div>", f"<p class='c foot' style='top:935px'>{e(t['foot'])}</p>"]
+    end = [bg, f"<h2 class='c' style='top:220px'>{e(z['line'])}</h2><div class='rule' style='top:345px'></div>",
+           f"<div class='c stats' style='top:430px'>{stats}</div>", f"<p class='c foot' style='top:820px'>{e(z['foot'])}</p>"]
     return ([shoot(b, CARD_CSS, work / f"title{i}.png") for i, b in enumerate(title)],
             [shoot(b, CARD_CSS, work / f"end{i}.png") for i, b in enumerate(end)])
 
 
 # ---------------------------------------------------------------- render
 
-ENC = ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-r", str(FPS)]
+ENC = ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-r", str(FPS),
+       "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+YUV = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"  # everything before it is composed in RGB
 
 
 def ff(*args: str) -> None:
@@ -295,9 +383,9 @@ def card_clip(layers: list[Path], seconds: float, out: Path) -> Path:
     chain, last = [], "0:v"
     for i in range(1, len(layers)):
         chain += [f"[{i}:v]format=rgba,fade=in:st={0.3 + 0.55 * (i - 1):.2f}:d=0.6:alpha=1[l{i}]",
-                  f"[{last}][l{i}]overlay[v{i}]"]
+                  f"[{last}][l{i}]overlay=format=gbrp[v{i}]"]
         last = f"v{i}"
-    chain.append(f"[{last}]fade=in:d=0.4,fade=out:st={seconds - 0.4}:d=0.4,format=yuv420p[v]")
+    chain.append(f"[{last}]fade=in:d=0.4:c=0x{PAPER},fade=out:st={seconds - 0.4}:d=0.4:c=0x{PAPER},{YUV}[v]")
     ff(*inputs, "-filter_complex", ";".join(chain), "-map", "[v]", *ENC, "-t", str(seconds), str(out))
     return out
 
@@ -309,14 +397,21 @@ def render(plan: dict[str, Any], out: Path, only: set[int] | None) -> None:
     scale = min(BOX[0] / cw, BOX[1] / ch)
     w, h = round(cw * scale / 2) * 2, round(ch * scale / 2) * 2
     x, y = (W - w) // 2, BOX[2]
-    segs = [s for i, s in enumerate(plan["segments"]) if only is None or i in only]
-    total = sum((s["to"] - s["from"]) / s["speed"] for s in segs)
+    segs = [{"raw": raw, "crop": f"crop={cw}:{ch}:{cx}:{cy},", "tab": plan["tab"], **s}
+            for i, s in enumerate(plan["segments"]) if only is None or i in only]
 
     with tempfile.TemporaryDirectory(prefix="rtlflow-cut-") as tmp:
         work = Path(tmp)
-        mask = frame(work / "frame.png", x, y, w, h)
+        if plan.get("shell") and only is None:
+            sh = plan["shell"]
+            segs = [{"raw": clip, "crop": "", "tab": line["tab"], "from": 0, "to": d, "speed": 1, "chapter": 0,
+                     "caption": sh["caption"], "note": sh["note"]}
+                    for line, (clip, d) in zip(sh["lines"], shell_clips(work, sh["lines"], w, h))] + segs
+        total = sum((s["to"] - s["from"]) / s["speed"] for s in segs)
+        tabs = list(dict.fromkeys(s["tab"] for s in segs))
+        frames = {t: frame(work / f"frame{i}.png", x, y, w, h, t) for i, t in enumerate(tabs)}
         with cf.ThreadPoolExecutor(8) as ex:
-            caps = list(ex.map(lambda i: caption(work / f"cap{i}.png", segs[i], x, y + h + 6, w), range(len(segs))))
+            caps = list(ex.map(lambda i: caption(work / f"cap{i}.png", segs[i], x, y + h + 12, w), range(len(segs))))
         starts, t = [], 0.0
         for s in segs:
             starts.append(t)
@@ -326,14 +421,14 @@ def render(plan: dict[str, Any], out: Path, only: set[int] | None) -> None:
             s, f = segs[i], work / f"seg{i:03d}.mp4"
             d = (s["to"] - s["from"]) / s["speed"]
             same = i > 0 and segs[i - 1]["caption"] == s["caption"]
-            graph = (f"[0:v]crop={cw}:{ch}:{cx}:{cy},setpts=(PTS-STARTPTS)/{s['speed']},fps={FPS},scale={w}:{h}:flags=lanczos,"
-                     f"pad={W}:{H}:{x}:{y}:0x070b17,setsar=1[v];[v][1:v]overlay[f];"
-                     f"[2:v]format=rgba{'' if same else ',fade=in:d=0.3:alpha=1'}[c];[f][c]overlay[g];"
-                     f"color=0x3ddbd9:s={W}x6:r={FPS}[p];"
-                     f"[g][p]overlay=x='-{W}+{W}*({starts[i]:.3f}+t)/{total:.3f}':y={H - 6}:shortest=0,format=yuv420p[o]")
+            graph = (f"[0:v]{s['crop']}setpts=(PTS-STARTPTS)/{s['speed']},fps={FPS},scale={w}:{h}:flags=lanczos,format=gbrp,"
+                     f"pad={W}:{H}:{x}:{y}:0x{PAPER},setsar=1[v];[v][1:v]overlay=format=gbrp[f];"
+                     f"[2:v]format=rgba{'' if same else ',fade=in:d=0.3:alpha=1'}[c];[f][c]overlay=format=gbrp[g];"
+                     f"color=0x{INK}:s={W}x6:r={FPS},format=gbrp[p];"
+                     f"[g][p]overlay=x='-{W}+{W}*({starts[i]:.3f}+t)/{total:.3f}':y={H - 6}:format=gbrp:shortest=0,{YUV}[o]")
             loop = ("-loop", "1", "-framerate", str(FPS), "-i")
-            ff("-ss", str(s["from"]), "-t", str(s["to"] - s["from"]), "-i", str(raw), *loop, str(mask), *loop, str(caps[i]),
-               "-filter_complex", graph, "-map", "[o]", *ENC, "-t", f"{d:.3f}", str(f))
+            ff("-ss", str(s["from"]), "-t", str(s["to"] - s["from"]), "-i", str(s["raw"]), *loop, str(frames[s["tab"]]),
+               *loop, str(caps[i]), "-filter_complex", graph, "-map", "[o]", *ENC, "-t", f"{d:.3f}", str(f))
             return f
 
         with cf.ThreadPoolExecutor(6) as ex:
