@@ -77,7 +77,9 @@ rtlflow tui --follow              # or f: tabs change by themselves as the run g
 
 Film one take from before `n` (New run) until Vivado's results are on screen; any recorder will do. `--zero` is the
 second of the recording at which the run started (the window's title bar has a clock; `run_start` in `events.jsonl` has
-the time). `cut.json` is meant to be corrected by hand. `video/capture.py <run> --task <id> -o RAW.mp4` films a replay
+the time). `cut.json` is meant to be corrected by hand. Beside the recording the cut lists every step the flow took by
+itself (`auto`, from the run's events) with the real elapsed time. An optional `ppa` block (`line`, `sub`, `columns`,
+`rows`, `foot`) adds a page with a table before the end card. `video/capture.py <run> --task <id> -o RAW.mp4` films a replay
 without a screen and needs no `--zero`. `video/capture.py --live <cid> --task <id> -o RAW.mp4`
 does the same with a real run, which it starts from the New run dialog (llama-server stays up afterwards). Needs ffmpeg, rsvg-convert, chromium and Noto Sans CJK TC.
 
@@ -148,7 +150,12 @@ jobs run, each waits for `[vivado].min_free_gb` free Windows RAM.
 - Default part `xczu7eg-ffvc1156-2-e` @ 4 ns (the part yolo26_fpga's license and
   flow are proven on). A tiny module still costs ~2.5 min (impl) — mostly Vivado
   start-up, device load and the fixed synth/P&R overhead.
-- Fmax is `1/(period − WNS)`, a path-delay figure; it ignores clocking limits.
+- Fmax is a path-delay figure: the shortest period at which every path still meets its requirement (a half-cycle path
+  counts double) and the flip-flops' own minimum period holds. It ignores the limits of clock buffers.
+- Power: `report_power` after routing, without simulation activity ("vectorless": Vivado's default toggle rates, resets
+  inactive). Dynamic power is read from the XPE export, because the report rounds to 1 mW. Out of context there are no
+  I/O buffers and no clock tree, so it covers the module's logic and wires only: good for comparing versions of a module.
+- FOM = Fmax / (dynamic power × (LUT + FF)), in MHz per mW per cell; higher is better. Not given for designs with DSPs/RAMs.
 
 ## How the pieces connect
 

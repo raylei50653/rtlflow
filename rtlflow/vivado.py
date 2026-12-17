@@ -35,7 +35,7 @@ import yaml
 
 from rtlflow import config
 
-FLOW_VERSION = "ooc-v2"
+FLOW_VERSION = "ooc-v3"
 CACHE = Path(os.environ.get("RTLFLOW_CACHE", "~/.cache/rtlflow")).expanduser() / "vivado"
 CLOCK_RE = re.compile(r"(^|_)(clk|clock|aclk)(_?\w{0,4})?$|^i?_?clk", re.IGNORECASE)
 
@@ -190,6 +190,13 @@ set latches [llength [get_cells -quiet -hier -filter {{REF_NAME =~ LD*}}]]
 report_utilization -file util.rpt
 report_timing_summary -max_paths 10 -report_unconstrained -file timing_summary.rpt
 report_timing -setup -max_paths 3 -nworst 1 -input_pins -file critical_paths.rpt
+set fp [open setup_paths.txt w]
+foreach p [get_timing_paths -setup -max_paths 2000] {{
+  puts $fp "[get_property REQUIREMENT $p] [get_property SLACK $p]"
+}}
+close $fp
+set_switching_activity -deassert_resets
+report_power -file power.rpt -xpe power.xpe
 set fp [open done.json w]
 puts $fp "{{\\"latches\\": $latches, \\"mode\\": \\"{s.mode}\\"}}"
 close $fp
@@ -235,6 +242,46 @@ def parse_timing_summary(text: str) -> dict[str, Any]:
                     return {"wns": _num(toks[0]), "tns": _num(toks[1]), "setup_fail": int(_num(toks[2]) or 0),
                             "whs": _num(toks[4]), "ths": _num(toks[5]), "hold_fail": int(_num(toks[6]) or 0)}
     return {}
+
+
+def min_period(paths: str, timing_summary: str, clock_ns: float) -> float | None:
+    """Shortest clock period the design would run at.
+
+    period - WNS is wrong as soon as the worst path has less than a full period (launched on one clock edge, captured on
+    the other): such a path has to fit in half of the new period too. So every path is scaled by its own requirement,
+    and the flip-flops' minimum period and pulse widths are respected.
+    """
+    need = []
+    for line in paths.splitlines():
+        req, slack = (_num(t) for t in (line.split() + ["", ""])[:2])
+        if req and slack is not None:
+            need.append((req - slack) * clock_ns / req)
+    if not need:
+        return None
+    for m in re.finditer(r"^(Min Period|(?:Low|High) Pulse Width) .*?\s(\d+\.\d+)\s+\d+\.\d+\s+-?\d+\.\d+\s", timing_summary, re.MULTILINE):
+        need.append(float(m[2]) * (1 if m[1] == "Min Period" else 2))
+    return round(max(need), 3)
+
+
+def parse_power(xpe: str) -> dict[str, Any]:
+    """Dynamic and static power. power.rpt rounds to 1 mW, far too coarse for a small module; the XPE export does not."""
+    dyn = stat = 0.0
+    sources = re.findall(r'<SOURCE name="[^"]*" voltage="([\d.]+)" icc="([\d.]+)" iccq="([\d.]+)"', xpe)
+    for volt, icc, iccq in sources:
+        dyn += float(volt) * float(icc)
+        stat += float(volt) * float(iccq)
+    activity = re.search(r'activityLevel="(\w+)"', xpe)
+    return {"dynamic_uw": round(dyn * 1e6, 1), "static_w": round(stat, 3),
+            "activity": activity[1] if activity else None} if sources else {}
+
+
+def figure_of_merit(m: dict[str, Any]) -> float | None:
+    """Fmax / (dynamic power x area): MHz per mW per LUT+FF, higher is better. None if DSPs or RAMs do part of the work."""
+    util, uw = m.get("util") or {}, (m.get("power") or {}).get("dynamic_uw")
+    area = util.get("lut", 0) + util.get("ff", 0)
+    if not (m.get("fmax_mhz") and uw and area) or any(util.get(k) for k in ("dsp", "bram", "uram")):
+        return None
+    return round(m["fmax_mhz"] / (uw / 1000 * area), 1)
 
 
 def parse_route_status(text: str) -> str | None:
@@ -360,12 +407,17 @@ def run(design: Design, s: Settings | None = None, *, tag: str = "", use_cache: 
     if done.exists():
         metrics.update(json.loads(done.read_text()))
         metrics["util"] = parse_util((job / "util.rpt").read_text(errors="replace"))
-        metrics["timing"] = parse_timing_summary((job / "timing_summary.rpt").read_text(errors="replace"))
+        summary = (job / "timing_summary.rpt").read_text(errors="replace")
+        metrics["timing"] = parse_timing_summary(summary)
+        metrics["power"] = parse_power((job / "power.xpe").read_text(errors="replace"))
         if (job / "route_status.rpt").exists():
             metrics["route"] = parse_route_status((job / "route_status.rpt").read_text(errors="replace"))
         wns = metrics["timing"].get("wns")
         if wns is not None:
-            metrics["fmax_mhz"] = round(1000.0 / (s.clock_ns - wns), 1) if s.clock_ns - wns > 0 else None
+            t_min = min_period((job / "setup_paths.txt").read_text(errors="replace"), summary, s.clock_ns)
+            metrics["min_period_ns"] = t_min
+            metrics["fmax_mhz"] = round(1000.0 / t_min, 1) if t_min else None
+            metrics["fom"] = figure_of_merit(metrics)
             whs = metrics["timing"].get("whs")
             metrics["met"] = wns >= 0 and (whs is None or whs >= 0) and metrics.get("route") in (None, "ok")
     metrics["seconds"] = round(time.time() - t0, 1)
@@ -373,7 +425,8 @@ def run(design: Design, s: Settings | None = None, *, tag: str = "", use_cache: 
 
     if status == "ok":  # cache only real results; keep the small reports next to them
         CACHE.joinpath(key).mkdir(parents=True, exist_ok=True)
-        for name in ("util.rpt", "timing_summary.rpt", "critical_paths.rpt", "route_status.rpt", "run.tcl", "ooc.xdc"):
+        for name in ("util.rpt", "timing_summary.rpt", "critical_paths.rpt", "route_status.rpt", "power.rpt", "power.xpe",
+                     "setup_paths.txt", "run.tcl", "ooc.xdc"):
             if (job / name).exists():
                 shutil.copyfile(job / name, CACHE / key / name)
         cached.write_text(json.dumps(metrics, indent=2))
@@ -386,5 +439,6 @@ def summary_line(m: dict[str, Any]) -> str:
     u, t = m.get("util", {}), m.get("timing", {})
     return (f"{m['top']}: LUT {u.get('lut', 0):.0f} FF {u.get('ff', 0):.0f} DSP {u.get('dsp', 0):.0f} "
             f"BRAM {u.get('bram', 0):g} | WNS {t.get('wns')} WHS {t.get('whs')} "
-            f"Fmax {m.get('fmax_mhz')} MHz {'MET' if m.get('met') else 'NOT MET'}"
+            f"Fmax {m.get('fmax_mhz')} MHz {'MET' if m.get('met') else 'NOT MET'} "
+            f"| dynamic {(m.get('power') or {}).get('dynamic_uw')} uW FOM {m.get('fom')}"
             f"{' (comb, vclk)' if m.get('combinational') else ''}{' [cached]' if m.get('cached') else ''}")

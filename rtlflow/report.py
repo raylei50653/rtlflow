@@ -31,6 +31,7 @@ def build(run_dir: Path) -> dict[str, Any]:
             "vivado_status": v.get("status"), "top": v.get("top"),
             "lut": util.get("lut"), "ff": util.get("ff"), "dsp": util.get("dsp"), "bram": util.get("bram"),
             "wns": timing.get("wns"), "whs": timing.get("whs"), "fmax_mhz": v.get("fmax_mhz"),
+            "min_period_ns": v.get("min_period_ns"), "dynamic_uw": (v.get("power") or {}).get("dynamic_uw"), "fom": v.get("fom"),
             "met": v.get("met"), "combinational": v.get("combinational"), "latches": v.get("latches"),
             "lint_warnings": (v.get("lint") or {}).get("warnings"),
         }
@@ -75,14 +76,15 @@ def markdown(r: dict[str, Any]) -> str:
         + (f" · wall {r['wall_seconds'] / 60:.1f} min" if r.get("wall_seconds") else ""),
         "",
         f"Vivado: {vs.get('mode')} on {vs.get('part')} @ {vs.get('clock_ns')} ns "
-        "(combinational tops: in→out against a virtual clock; Fmax = 1/(period − WNS), path delay only)",
+        "(combinational tops: in→out against a virtual clock; Fmax from path delay only; power at that clock, "
+        "estimated without simulation activity; FOM = Fmax / (dynamic mW × (LUT + FF)))",
         "",
         "| group | passed |",
         "|---|---|",
         *[f"| {g} | {v['passed']}/{v['tasks']} |" for g, v in sorted(r["groups"].items())],
         "",
-        "| task | diff | result | iters | lint fix | LLM min | out tok | LUT | FF | DSP | BRAM | WNS ns | Fmax MHz | met |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| task | diff | result | iters | lint fix | LLM min | out tok | LUT | FF | DSP | BRAM | WNS ns | Fmax MHz | dyn µW | FOM | met |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in r["tasks"]:
         met = {True: "✔", False: "✘"}.get(row["met"], row["vivado_status"] or "–")
@@ -90,5 +92,6 @@ def markdown(r: dict[str, Any]) -> str:
             f"| {row['id'].removeprefix('cvdp_copilot_')} | {row['difficulty']} | {row['status']} | {row['iterations']} "
             f"| {_f(row.get('lint_fixes'))} | {row['llm_seconds'] / 60:.1f} | {row['completion_tokens']} | {_f(row['lut'], '{:.0f}')} "
             f"| {_f(row['ff'], '{:.0f}')} | {_f(row['dsp'], '{:.0f}')} | {_f(row['bram'])} | {_f(row['wns'], '{:.3f}')} "
-            f"| {_f(row['fmax_mhz'], '{:.0f}')}{' (comb)' if row['combinational'] else ''} | {met} |")
+            f"| {_f(row['fmax_mhz'], '{:.0f}')}{' (comb)' if row['combinational'] else ''} "
+            f"| {_f(row['dynamic_uw'], '{:.0f}')} | {_f(row['fom'], '{:.0f}')} | {met} |")
     return "\n".join(lines) + "\n"

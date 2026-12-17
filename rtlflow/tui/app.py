@@ -947,6 +947,11 @@ class RtlflowApp(App):
         g.add_row("timing", Text.assemble(("✔ MET" if v.get("met") else "✘ NOT MET", "bold green" if v.get("met") else "bold red"),
                   f"  TNS {timing.get('tns')}  WHS {timing.get('whs')}  THS {timing.get('ths')}  route {v.get('route')}"
                   "  (Fmax from path delay)"))
+        if power := v.get("power"):
+            g.add_row("power", f"dynamic {power.get('dynamic_uw')} µW at {v.get('clock_ns')} ns, {power.get('activity')} estimate"
+                      f" · device static {power.get('static_w')} W")
+        if v.get("fom"):
+            g.add_row("FOM", f"Fmax / (dynamic mW × (LUT + FF)) = {v['fom']:g}, higher is better")
         lint = v.get("lint") or {}
         g.add_row("lint", f"{lint.get('warnings', '–')} warnings " + " ".join(f"{k}×{n}" for k, n in
                                                                             (lint.get("codes") or {}).items()))

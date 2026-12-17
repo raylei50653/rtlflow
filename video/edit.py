@@ -32,12 +32,18 @@ from rtlflow.tui import data, story
 
 W, H, FPS = 1920, 1080, 30
 BOX = (1560, 884, 66)  # largest size of the recording and its distance from the top
+LEFT, PANEL = 36, (1620, 264)  # x of the recording; x and width of the list of automatic steps beside it
 BAR = 40               # height of the window's title bar, above the recording
 WIN_FONTS = "file:///mnt/c/Windows/Fonts"
 PAPER, INK = "f6f1e6", "1f3a5f"  # background, and the colour of titles and progress
 COMMAND = ".venv/bin/rtlflow tui --follow"
-TITLE_S, END_S = 8, 9  # seconds
-CHAPTERS = ["規格", "生成", "驗證", "分析", "修正", "實作"]
+TITLE_S, FLOW_S, PPA_S, END_S = 8, 10, 12, 9  # seconds
+
+
+def term_font(style: str) -> Path | None:
+    """The font of the Windows Terminal window, if it is installed."""
+    return next(Path("/mnt/c").glob(
+        f"Users/*/AppData/Local/Microsoft/Windows/Fonts/JetBrainsMonoNLNerdFontMono-{style}.ttf"), None)
 
 
 def ffprobe(video: Path) -> dict[str, float]:
@@ -100,74 +106,100 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
     wsl = "WSL2" in platform.release()
     facts = [f"{model}（{quant[0]} 量化）" if quant else model, "llama.cpp", *([gpu] if gpu else [])]
 
-    marks: list[tuple[float, float, float, int, str, str]] = []   # start, end, rate, chapter, caption, note
-    waits: list[tuple[float, float, int, str, str]] = []          # what is going on between them
-    load = 0 if replay.is_replay(run_dir.name) else max(0.0, evs[0]["ts"] - st["started"])  # llama-server starting
-    marks.append((0, max(0.2, zero - load), 1, 0, f"全部在這台{computer}上執行，不依賴雲端", "模型 " + " · ".join(facts)))
+    marks: list[tuple[float, float, float, str, str]] = []   # start, end, rate, caption, note
+    waits: list[tuple[float, float, str, str]] = []          # what is going on between them
+    steps: list[dict[str, Any]] = []                         # what the flow did by itself, in order
+
+    def begin(name: str, ts: float, x: float) -> None:
+        steps.append({"name": name, "at": round(x, 2), "done": None, "ok": True, "note": "", "ts": ts})
+
+    def finish(name: str, ts: float, x: float, note: str = "", ok: bool = True) -> None:
+        if not steps or steps[-1]["done"] is not None:
+            begin(name, ts, x)
+        s = steps[-1]
+        s.update(done=round(x, 2), ok=ok, note=note or f"{ts - s['ts']:.0f} 秒")
+
+    live = not replay.is_replay(run_dir.name)
+    load = max(0.0, evs[0]["ts"] - st["started"]) if live else 0  # llama-server starting
+    marks.append((0, max(0.2, zero - load), 1, "人只做一件事：選題目，按下 Start",
+                  "之後每一步由程式自動接續，畫面也會自己跟著切換"))
     if load > 3:
-        waits.append((zero - load, zero, 0, "載入模型", ""))
-    failed, role, judged, blocked = 0, None, False, False  # judged: the newest candidate has its verdict
+        waits.append((zero - load, zero, "自動啟動本機模型", f"{model} 載入這台{computer}的記憶體與顯示卡"))
+        begin("啟動模型", st["started"], zero - load)
+        finish("", evs[0]["ts"], zero)
+    failed, role, judged, blocked, current = 0, None, False, False, ""  # judged: the newest candidate has its verdict
     for e in evs:
         x, kind = at(e["ts"]), e["type"]
         t = st["tasks"].get(e.get("id") or "", {})
         if kind == "task_start":
-            failed, role, judged, blocked = 0, None, False, False
-            marks.append((x, x + 6.5, 0.85, 1, "輸入：一份自然語言規格", "生成時只給模型題目，不給測試平台"))
+            failed, role, judged, blocked, current = 0, None, False, False, e["id"]
+            marks.append((x, x + 6.5, 0.85, "自動讀入題目的規格", "生成時只給模型題目，不給測試平台"))
         elif kind == "llm_start":
-            if e["role"] == "generator" and role not in (None, "generator") and judged and failed:
-                steps = [s for s in story.steps(st, current) if s.is_sim]
-                if story.reflection(steps[failed - 1])[1]:
-                    marks += [(x + 0.8, x + 8, 0.8, 4, "模型找出失敗的原因", ""),
-                              (x + 8, x + 16.5, 0.8, 4, "並寫出修改方法", "")]
+            if e["role"] == "generator":
+                if role not in (None, "generator") and judged and failed:
+                    finish("分析原因", e["ts"], x)
+                    sims = [s for s in story.steps(st, current) if s.is_sim]
+                    if story.reflection(sims[failed - 1])[1]:
+                        marks += [(x + 0.8, x + 8, 0.8, "模型自己找出失敗的原因", ""),
+                                  (x + 8, x + 16.5, 0.8, "並決定怎麼改", "")]
+                begin("依訊息修正" if blocked else f"寫第 {failed + 1} 版", e["ts"], x)
+            elif judged and (not steps or steps[-1]["done"] is not None):
+                begin("分析原因", e["ts"], x)
             role = e["role"]
         elif kind == "llm_end":
             dec = (e.get("completion_tokens") or 0) / (e.get("decode_tps") or 60) / side.get("speed", 1)
-            begin = x - e["seconds"] / side.get("speed", 1)
+            x0 = x - e["seconds"] / side.get("speed", 1)
             tok = f"{e.get('completion_tokens') or 0:,} tokens · {e['seconds']:.0f} 秒"
             if e["role"] == "generator":
-                ch = 5 if failed or blocked else 2
-                say = ("依照 lint 訊息修正" if blocked else f"依照分析重寫第 {failed + 1} 版" if failed
-                       else f"{model} 在本機寫出 RTL")
-                marks.append((x - min(dec, 10), x, 0.8, ch, say, tok))
-                waits.append((begin, x, ch, "讀入 lint 訊息" if blocked else "讀入分析結果" if failed else "讀入規格", ""))
+                say = ("模型依照 lint 訊息自動修正" if blocked else f"模型依照分析，自動重寫第 {failed + 1} 版" if failed
+                       else "模型自動寫出第 1 版 RTL")
+                marks.append((x - min(dec, 10), x, 0.8, say, tok))
+                waits.append((x0, x, "Lint 訊息自動退回給模型" if blocked else "分析結果自動送回，準備重寫" if failed
+                              else "模型讀入規格", ""))
+                finish("", e["ts"], x)
                 judged = blocked = False
             else:
-                waits.append((begin, x, 4 if judged else 3, "模型讀錯誤訊息、推理訊號時序" if judged
-                              else "檢查這次修正的效果", tok))
-        elif kind == "lint" and e["status"] == "BLOCK":
-            blocked = True
-            marks.append((x + 0.5, x + 8, 0.9, 3, "Lint 先擋下問題，不必等到模擬", e.get("detail") or ""))
+                waits.append((x0, x, "失敗訊息自動交給模型分析" if judged else "自動重跑模擬，並由模型確認修正效果", tok))
+        elif kind == "lint":
+            blocked = e["status"] == "BLOCK"
+            finish("Lint 檢查", e["ts"], x, "沒過" if blocked else "通過", not blocked)
+            if blocked:
+                marks.append((x + 0.5, x + 8, 0.9, "寫完自動檢查：Lint 擋下問題", e.get("detail") or ""))
+            else:
+                begin("模擬測試", e["ts"], x)
         elif kind == "iteration":
             judged = True
+            ok = e["verdict"] != "FAIL"
+            finish("模擬測試", e["ts"], x, "通過" if ok else "沒過", ok)
             step = [s for s in story.steps(st, e["id"]) if s.is_sim][int(e["iteration"]) - 1]
-            if e["verdict"] == "FAIL":
+            if not ok:
                 failed += 1
                 report = step.iter_dir / "evaluator_error_report.txt" if step.iter_dir else None
                 why = story.failure(report.read_text(errors="replace")).lines if report and report.exists() else []
-                marks.append((x + 0.8, x + 9.5, 0.9, 3, f"第 {e['iteration']} 版沒通過模擬", (why or [""])[0]))
+                marks.append((x + 0.8, x + 9.5, 0.9, f"自動跑模擬：第 {e['iteration']} 版沒通過", (why or [""])[0]))
             else:
-                marks += [(x + 0.8, x + 11, 0.9, 3, f"第 {e['iteration']} 版通過測試", ""),
-                          (x + 11, x + 20, 0.9, 3, "通過驗證的 RTL", "")]
+                marks += [(x + 0.8, x + 11, 0.9, f"第 {e['iteration']} 版通過測試", ""),
+                          (x + 11, x + 20, 0.9, "通過驗證的 RTL", "")]
         elif kind == "vivado_start":
-            waits.append((x, 1e9, 6, "通過的設計自動送進 Vivado：合成、佈局、繞線", ""))
+            begin("Vivado", e["ts"], x)
+            waits.append((x, 1e9, "通過後自動送進 Vivado：合成、佈局、繞線", ""))
         elif kind == "vivado_end":
             v = t.get("vivado") or {}
             u, tm = v.get("util") or {}, v.get("timing") or {}
-            marks.append((x + 0.8, x + tail, 0.9, 6, f"{v.get('clock_ns')} ns 時序{'達標' if v.get('met') else '未達標'}",
+            finish("Vivado", e["ts"], x, "達標" if v.get("met") else "未達標", bool(v.get("met")))
+            marks.append((x + 0.8, x + tail, 0.9, f"{v.get('clock_ns')} ns 時序{'達標' if v.get('met') else '未達標'}",
                           f"Fmax {v.get('fmax_mhz') or 0:.0f} MHz · WNS {tm.get('wns')} ns · LUT {u.get('lut', 0):.0f} · FF {u.get('ff', 0):.0f}"))
-        current = e["id"] if kind == "task_start" else locals().get("current")
 
     marks.sort()
     segs: list[dict[str, Any]] = []
 
-    def add(a: float, b: float, rate: float, ch: int, caption: str, note: str) -> None:
+    def add(a: float, b: float, rate: float, caption: str, note: str) -> None:
         b = min(b, info["d"])
         if b - a > 0.15:
-            segs.append({"from": round(a, 2), "to": round(b, 2), "speed": rate, "chapter": ch, "caption": caption,
-                         "note": note})
+            segs.append({"from": round(a, 2), "to": round(b, 2), "speed": rate, "caption": caption, "note": note})
 
     pos = 0.0
-    for i, (a, b, rate, ch, cap, note) in enumerate(marks):
+    for i, (a, b, rate, cap, note) in enumerate(marks):
         if i + 1 < len(marks):
             b = min(b, marks[i + 1][0])
         a = max(a, pos)
@@ -177,15 +209,15 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
             for p, q in zip(edges, edges[1:]):
                 w = next((w for w in reversed(waits) if w[0] <= (p + q) / 2 <= w[1]), None)
                 rate_ = max(1, round((q - p) / compressed(q - p)))
-                add(p, q, rate_, *(w[2:] if w else (segs[-1]["chapter"], segs[-1]["caption"], segs[-1]["note"])))
+                add(p, q, rate_, *(w[2:] if w else (segs[-1]["caption"], segs[-1]["note"])))
         elif segs and a > pos:
             segs[-1]["to"] = round(a, 2)
         if b > a:
-            add(a, b, rate, ch, cap, note)
+            add(a, b, rate, cap, note)
             pos = b
 
     task = next(iter(st["tasks"].values()))
-    v, llm = task.get("vivado") or {}, task.get("llm") or {}
+    v = task.get("vivado") or {}
     wall = (replay.read_json(run_dir / "live.json").get("length") or (st.get("ended") or 0) - (st.get("started") or 0))
     return {
         "raw": str(raw.resolve()), "run": run_dir.name, "crop": None, "tab": COMMAND.split()[0],
@@ -196,10 +228,13 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
              "branch": "demo-prep", "type": COMMAND, "wait": 0.6}]},
         "title": {"name": "rtlflow", "line": "本機 LLM 自動撰寫、驗證並實作 RTL", "over": "期末報告", "foot": "",
                   "facts": [["執行環境", f"本機{' WSL2 ' if wsl else ''}部署，不依賴雲端"], ["使用模型", facts[0]], ["推論與硬體", " · ".join(facts[1:])]]},
+        "flow": True,
+        "auto": {"steps": [{k: v for k, v in s.items() if k != "ts"} for s in steps], "start": round(zero - load, 2),
+                 "end": round(zero - load + wall, 2) if live else None},  # None: a replay's clock is not real time
         "segments": segs,
-        "end": {"line": "從規格到時序達標，全程在一台" + computer + "上自動完成",
-                "stats": [[str(len(task.get("iterations") or [])), "版 RTL"], [f"{wall / 60:.1f}", "分鐘，實際總時間"],
-                          [f"{(llm.get('completion_tokens') or 0) / 1000:.1f}k", "tokens，本機產生"],
+        "end": {"line": "按一次 Start，自動做到時序達標",
+                "stats": [["0", "次中途人工操作"], [str(len(task.get("iterations") or [])), "版 RTL，自動修正"],
+                          [f"{wall / 60:.1f}", "分鐘，實際總時間"],
                           [f"{v.get('fmax_mhz') or 0:.0f}", "MHz Fmax"]],
                 "foot": "llama.cpp · ACE-RTL · CVDP · cocotb · Vivado"}}
 
@@ -266,8 +301,8 @@ def frame(out: Path, x: int, y: int, w: int, h: int, tab: str) -> Path:
 def shell_clips(work: Path, lines: list[dict[str, Any]], w: int, h: int) -> list[tuple[Path, float]]:
     """Commands being typed at a zsh prompt, one clip per line; the last one ends on the empty line after Enter."""
     e = html.escape
-    face = "".join(f"@font-face {{ font-family: Term; src: url('{f.as_uri()}'); }}" for f in Path("/mnt/c").glob(
-        "Users/*/AppData/Local/Microsoft/Windows/Fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf"))
+    font = term_font("Regular")
+    face = f"@font-face {{ font-family: Term; src: url('{font.as_uri()}'); }}" if font else ""
     css = f"""{face}
         body {{ background: #1f1f1f; }}
         pre {{ font: {w / 120 / 0.6:.3f}px/{h / 34:.3f}px Term, 'Cascadia Mono', monospace; color: #ccc; padding: 10px 12px; }}
@@ -305,23 +340,51 @@ def shell_clips(work: Path, lines: list[dict[str, Any]], w: int, h: int) -> list
 
 def caption(out: Path, s: dict[str, Any], x: int, y: int, w: int) -> Path:
     e = html.escape
-    steps = "".join(f"<i class='{'on' if i == s['chapter'] else 'was' if i < s['chapter'] else ''}'>{e(c)}</i>"
-                    for i, c in enumerate(CHAPTERS, 1))
     fast = f"<b class='fast'>▶▶ {s['speed']:g}×</b>" if s["speed"] >= 2 else ""
     return shoot(f"<div class='bar'><div class='say'><p>{e(s['caption'])}</p><small>{e(s['note'])}</small></div>"
-                 f"{fast}<div class='steps'>{steps}</div></div>", f"""
+                 f"{fast}</div>", f"""
         .bar {{ position: absolute; left: {x}px; width: {w}px; top: {y}px; height: {H - y - 12}px; display: flex;
                 align-items: center; gap: 28px; }}
         .say {{ flex: 1; min-width: 0; }}
         .say p {{ font-size: 38px; font-weight: 700; line-height: 1.3; white-space: nowrap; color: #{INK}; }}
         .say small {{ display: block; font-size: 25px; color: #5d6470; white-space: nowrap; overflow: hidden;
                       text-overflow: ellipsis; min-height: 36px; }}
-        .fast {{ font-size: 30px; color: #fff; background: #c2702a; border-radius: 8px; padding: 4px 18px; }}
-        .steps {{ display: flex; gap: 8px; }}
-        .steps i {{ font-style: normal; font-size: 22px; padding: 5px 14px; border-radius: 6px; color: #a0987f;
-                    border: 1.5px solid #ddd3bb; }}
-        .steps .was {{ color: #2f7d5b; border-color: #a9cdb9; }}
-        .steps .on {{ color: #fff; background: #{INK}; border-color: #{INK}; font-weight: 700; }}""", out)
+        .fast {{ font-size: 30px; color: #fff; background: #c2702a; border-radius: 8px; padding: 4px 18px; }}""", out)
+
+
+ROWS = 11  # steps that fit beside the recording
+
+
+def panel(out: Path, steps: list[dict[str, Any]], at: float, y: int, h: int) -> Path:
+    """The steps the flow has taken by itself up to this second of the recording; render() adds the running clock."""
+    e, rows = html.escape, ""
+    for s in [s for s in steps if s["at"] <= at][-ROWS:]:
+        done = s["done"] is not None and s["done"] <= at
+        cls, mark = ("now", "") if not done else ("ok", "✓") if s["ok"] else ("bad", "✕")
+        rows += f"<li class='{cls}'><i>{mark}</i>{e(s['name'])}<small>{e(s['note']) if done else '執行中'}</small></li>"
+    started = bool(rows)
+    x, w = PANEL
+    return shoot(f"<div class='p'><h3>自動流程</h3><ul>{rows or '<p>等待按下 Start</p>'}</ul><div class='b'>"
+                 f"<small>實際經過時間</small><div class='clock'></div><small>Start 後人工操作</small>"
+                 f"<b>{'0 次' if started else '–'}</b></div></div>", f"""
+        .p {{ position: absolute; left: {x}px; top: {y}px; width: {w}px; height: {h}px; background: #fffdf8; border-radius: 10px;
+              border: 1.5px solid #d9cdb0; border-top: 6px solid #{INK}; padding: 14px 16px; }}
+        h3 {{ font-size: 27px; color: #{INK}; margin-bottom: 10px; }}
+        ul {{ list-style: none; padding: 0; position: relative; }}
+        ul p {{ font-size: 22px; color: #8a7d5e; padding: 8px 0; }}
+        li {{ height: 52px; display: flex; align-items: center; gap: 10px; font-size: 23px; font-weight: 700; white-space: nowrap;
+              position: relative; margin: 0 -8px; padding: 0 8px; border-radius: 8px; }}
+        li + li::before {{ content: ''; position: absolute; left: 20px; top: -13px; height: 26px; width: 2px; background: #cfc3a5; }}
+        li i {{ width: 26px; height: 26px; border-radius: 50%; color: #fff; font: 700 17px/26px 'Noto Sans CJK TC', 'DejaVu Sans';
+                text-align: center; position: relative; }}
+        li small {{ margin-left: auto; font-size: 20px; font-weight: 400; color: #6d6652; }}
+        .ok i {{ background: #2f8f63; }}
+        .bad i {{ background: #c8402f; }} .bad small {{ color: #c8402f; font-weight: 700; }}
+        .now {{ background: #fbe9d3; }} .now i {{ background: #c2702a; }} .now small {{ color: #c2702a; }}
+        .b {{ position: absolute; left: 16px; right: 16px; bottom: 12px; border-top: 1.5px solid #d9cdb0; padding-top: 12px; }}
+        .b small {{ display: block; font-size: 20px; color: #6d6652; }}
+        .b .clock {{ height: 64px; }}
+        .b b {{ font-size: 42px; line-height: 1.25; color: #{INK}; }}""", out)
 
 
 CARD_CSS = f"""
@@ -336,10 +399,25 @@ h2 {{ font-family: 'Noto Serif CJK TC'; font-size: 56px; font-weight: 700; color
 .facts div:first-child {{ border-left: 0; }}
 .facts small {{ display: block; font-size: 25px; color: #8a7d5e; margin-bottom: 4px; }}
 .facts b {{ font-size: 33px; font-weight: 700; color: #26303d; }}
-.flow {{ display: flex; justify-content: center; align-items: center; gap: 14px; font-size: 32px; font-weight: 700; }}
-.flow span {{ background: #fffdf8; border: 2px solid #{INK}; border-radius: 8px; padding: 12px 30px; color: #{INK}; }}
-.flow em {{ font-style: normal; color: #c2702a; }}
-.flow .last {{ background: #{INK}; color: #fff; }}
+.sub {{ font-size: 32px; color: #5d6470; }}
+.box {{ position: absolute; width: 240px; height: 132px; border-radius: 10px; background: #fffdf8; border: 2.5px solid #{INK};
+        display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 36px; font-weight: 700;
+        color: #{INK}; }}
+.box small {{ font-size: 24px; font-weight: 400; color: #5d6470; }}
+.box.me {{ background: #c2702a; border-color: #c2702a; color: #fff; }} .box.me small {{ color: #fff; }}
+.box.last {{ background: #{INK}; color: #fff; }} .box.last small {{ color: #d5dcec; }}
+.zone {{ position: absolute; border: 3px dashed #b9a97f; border-radius: 18px; }}
+.zone b {{ position: absolute; left: 28px; top: -21px; padding: 0 14px; background: #{PAPER}; font-size: 28px; color: #7a6a48; }}
+.lab {{ position: absolute; width: 300px; text-align: center; font-size: 25px; font-weight: 700; }}
+table {{ margin: 0 auto; border-collapse: collapse; font-size: 33px; }}
+th, td {{ padding: 13px 40px; text-align: right; border-bottom: 1.5px solid #ddd3bb; }}
+th {{ font-size: 28px; color: #6d6652; border-bottom: 3px solid #{INK}; }}
+th small {{ display: block; font-size: 22px; font-weight: 400; }}
+td:first-child, th:first-child {{ text-align: left; font-weight: 700; }}
+td small {{ font-size: 24px; font-weight: 400; color: #6d6652; margin-left: 10px; }}
+td:nth-child(3) {{ font-weight: 700; color: #{INK}; }}
+td:nth-child(4) {{ color: #2f7d5b; font-weight: 700; }}
+tr.fom td {{ border-bottom: 0; background: #ece3cc; }}
 .stats {{ display: flex; justify-content: center; gap: 32px; }}
 .stats div {{ width: 350px; padding: 32px 0 28px; border-radius: 10px; background: #fffdf8; border: 1.5px solid #d9cdb0;
               border-top: 6px solid #{INK}; }}
@@ -348,23 +426,60 @@ h2 {{ font-family: 'Noto Serif CJK TC'; font-size: 56px; font-weight: 700; color
 """
 
 
-def cards(work: Path, plan: dict[str, Any]) -> tuple[list[Path], list[Path]]:
-    """Layers of the title and of the end card; each layer fades in after the one before."""
+def flow_layers() -> list[str]:
+    """The workflow: one thing a person does, and everything that follows from it."""
+    def box(x: int, y: int, name: str, by: str, cls: str = "") -> str:
+        return f"<div class='box {cls}' style='left:{x}px;top:{y}px'>{name}<small>{by}</small></div>"
+
+    def arrow(path: str, head: str, colour: str, label: str = "", lx: int = 0, ly: int = 0) -> str:
+        text = f"<div class='lab' style='left:{lx - 150}px;top:{ly}px;color:{colour}'>{label}</div>" if label else ""
+        return (f"<svg width='{W}' height='{H}' style='position:absolute;left:0;top:0'><path d='{path}' fill='none' stroke='{colour}' "
+                f"stroke-width='4'/><path d='{head}' fill='{colour}'/></svg>{text}")
+
+    def right(x: int, to: int, label: str = "") -> str:
+        return arrow(f"M{x} 506H{to - 14}", f"M{to} 506l-18 -10v20z", ok, label, (x + to) // 2, 458)
+
+    ok, bad = "#2f7d5b", "#c8402f"
+    return [
+        "<div class='bg'></div><h2 class='c' style='top:90px'>按一次 Start，之後全部自動</h2>"
+        "<p class='c sub' style='top:190px'>每一步做完就觸發下一步；沒過，就帶著錯誤訊息自動退回去改</p>",
+        box(70, 440, "按 Start", "唯一的人工步驟", "me"),
+        "<div class='zone' style='left:385px;top:310px;width:1475px;height:580px'><b>rtlflow 自動執行</b></div>"
+        + right(310, 440) + box(440, 440, "寫 RTL", "本機 LLM"),
+        right(680, 805) + box(805, 440, "Lint 檢查", "Verilator"),
+        arrow("M925 440V372H600V424", "M600 440l-10 -18h20z", bad, "沒過，退回修正", 762, 332),
+        right(1045, 1170, "通過") + box(1170, 440, "模擬測試", "cocotb"),
+        arrow("M1290 572V766H1061", "M1045 766l18 -10v20z", bad, "沒過", 1340, 650) + box(805, 700, "分析原因", "本機 LLM")
+        + arrow("M805 766H560V588", "M560 572l-10 18h20z", bad, "照分析重寫", 660, 782),
+        right(1410, 1535, "通過") + box(1535, 440, "FPGA 實作", "Vivado", "last")
+        + "<div class='lab' style='left:1505px;top:590px;color:#5d6470;font-weight:400'>面積、時序、功耗報告</div>"]
+
+
+def cards(work: Path, plan: dict[str, Any]) -> dict[str, list[Path]]:
+    """Layers of each full-page card; each layer fades in after the one before."""
     e = html.escape
     t, z = plan["title"], plan["end"]
-    flow = "<em>→</em>".join(f"<span class='{'last' if i == 5 else ''}'>{c}</span>" for i, c in enumerate(CHAPTERS))
     stats = "".join(f"<div><b>{e(a)}</b><small>{e(b)}</small></div>" for a, b in z["stats"])
     facts = "".join(f"<div><small>{e(a)}</small><b>{e(b)}</b></div>" for a, b in t["facts"])
     bg = "<div class='bg'></div>"
-    title = [f"{bg}<p class='c over' style='top:130px'>{e(t['over'])}</p>",
-             f"<h1 class='c' style='top:205px'>{e(t['name'])}</h1>",
-             f"<h2 class='c' style='top:440px'>{e(t['line'])}</h2><div class='rule' style='top:560px'></div>",
-             f"<div class='c facts' style='top:610px'>{facts}</div>",
-             f"<div class='c flow' style='top:775px'>{flow}</div>", f"<p class='c foot' style='top:935px'>{e(t['foot'])}</p>"]
-    end = [bg, f"<h2 class='c' style='top:220px'>{e(z['line'])}</h2><div class='rule' style='top:345px'></div>",
-           f"<div class='c stats' style='top:430px'>{stats}</div>", f"<p class='c foot' style='top:820px'>{e(z['foot'])}</p>"]
-    return ([shoot(b, CARD_CSS, work / f"title{i}.png") for i, b in enumerate(title)],
-            [shoot(b, CARD_CSS, work / f"end{i}.png") for i, b in enumerate(end)])
+    pages = {
+        "title": [f"{bg}<p class='c over' style='top:190px'>{e(t['over'])}</p>",
+                  f"<h1 class='c' style='top:265px'>{e(t['name'])}</h1>",
+                  f"<h2 class='c' style='top:500px'>{e(t['line'])}</h2><div class='rule' style='top:620px'></div>",
+                  f"<div class='c facts' style='top:680px'>{facts}</div>", f"<p class='c foot' style='top:880px'>{e(t['foot'])}</p>"],
+        "end": [bg, f"<h2 class='c' style='top:220px'>{e(z['line'])}</h2><div class='rule' style='top:345px'></div>",
+                f"<div class='c stats' style='top:430px'>{stats}</div>", f"<p class='c foot' style='top:820px'>{e(z['foot'])}</p>"]}
+    if plan.get("flow"):
+        pages["flow"] = flow_layers()
+    if p := plan.get("ppa"):
+        head = "".join(f"<th>{e(a)}<small>{e(b)}</small></th>" for a, b in p["columns"])
+        rows = "".join(f"<tr class='{'fom' if r[0].startswith('FOM') else ''}'><td>{e(r[0])}<small>{e(r[1])}</small></td>"
+                       + "".join(f"<td>{e(c)}</td>" for c in r[2:]) + "</tr>" for r in p["rows"])
+        pages["ppa"] = [f"{bg}<h2 class='c' style='top:80px'>{e(p['line'])}</h2><p class='c sub' style='top:175px'>{e(p['sub'])}</p>",
+                        f"<div class='c' style='top:260px'><table><tr><th></th>{head}</tr>{rows}</table></div>",
+                        "<div class='c foot' style='top:890px;font-size:25px;line-height:1.6'>"
+                        + "<br>".join(map(e, p["foot"])) + "</div>"]
+    return {k: [shoot(b, CARD_CSS, work / f"{k}{i}.png") for i, b in enumerate(v)] for k, v in pages.items()}
 
 
 # ---------------------------------------------------------------- render
@@ -396,7 +511,7 @@ def render(plan: dict[str, Any], out: Path, only: set[int] | None) -> None:
     cw, ch, cx, cy = plan.get("crop") or (info["w"], info["h"], 0, 0)
     scale = min(BOX[0] / cw, BOX[1] / ch)
     w, h = round(cw * scale / 2) * 2, round(ch * scale / 2) * 2
-    x, y = (W - w) // 2, BOX[2]
+    x, y = LEFT, BOX[2]
     segs = [{"raw": raw, "crop": f"crop={cw}:{ch}:{cx}:{cy},", "tab": plan["tab"], **s}
             for i, s in enumerate(plan["segments"]) if only is None or i in only]
 
@@ -404,7 +519,7 @@ def render(plan: dict[str, Any], out: Path, only: set[int] | None) -> None:
         work = Path(tmp)
         if plan.get("shell") and only is None:
             sh = plan["shell"]
-            segs = [{"raw": clip, "crop": "", "tab": line["tab"], "from": 0, "to": d, "speed": 1, "chapter": 0,
+            segs = [{"raw": clip, "crop": "", "tab": line["tab"], "from": 0, "to": d, "speed": 1, "still": True,
                      "caption": sh["caption"], "note": sh["note"]}
                     for line, (clip, d) in zip(sh["lines"], shell_clips(work, sh["lines"], w, h))] + segs
         total = sum((s["to"] - s["from"]) / s["speed"] for s in segs)
@@ -412,6 +527,10 @@ def render(plan: dict[str, Any], out: Path, only: set[int] | None) -> None:
         frames = {t: frame(work / f"frame{i}.png", x, y, w, h, t) for i, t in enumerate(tabs)}
         with cf.ThreadPoolExecutor(8) as ex:
             caps = list(ex.map(lambda i: caption(work / f"cap{i}.png", segs[i], x, y + h + 12, w), range(len(segs))))
+            auto = plan.get("auto")
+            times = sorted({-1.0, *(t for s in auto["steps"] for t in (s["at"], s["done"]) if t is not None)}) if auto else []
+            panels = list(ex.map(lambda i: panel(work / f"panel{i}.png", auto["steps"], times[i], y - BAR, h + BAR),
+                                 range(len(times))))
         starts, t = [], 0.0
         for s in segs:
             starts.append(t)
@@ -421,21 +540,36 @@ def render(plan: dict[str, Any], out: Path, only: set[int] | None) -> None:
             s, f = segs[i], work / f"seg{i:03d}.mp4"
             d = (s["to"] - s["from"]) / s["speed"]
             same = i > 0 and segs[i - 1]["caption"] == s["caption"]
+            a, b = (-1.0, -0.5) if s.get("still") else (s["from"], s["to"])
+            shown = [k for k, t in enumerate(times) if t < b and (k + 1 == len(times) or times[k + 1] > a)]
+            side, last = "", "g"
+            for n, k in enumerate(shown):
+                begin = max(0.0, (times[k] - a) / s["speed"])
+                side += f"[{last}][{n + 3}:v]overlay=format=gbrp:enable='gte(t,{begin:.3f})'[q{n}];"
+                last = f"q{n}"
+            if auto and auto.get("end"):
+                el = "0" if s.get("still") else f"clip({a}+t*{s['speed']}-{auto['start']},0,{auto['end'] - auto['start']:.2f})"
+                font = term_font("Bold")
+                side += (f"[{last}]drawtext={f'fontfile={font}' if font else 'font=monospace'}:fontsize=52:fontcolor=0x{INK}:"
+                         f"x={PANEL[0] + 16}:y={y + h - 150}:text='%{{eif\\:trunc(({el})/60)\\:d\\:2}}\\:"
+                         f"%{{eif\\:mod(trunc({el}),60)\\:d\\:2}}'[clk];")
+                last = "clk"
             graph = (f"[0:v]{s['crop']}setpts=(PTS-STARTPTS)/{s['speed']},fps={FPS},scale={w}:{h}:flags=lanczos,format=gbrp,"
                      f"pad={W}:{H}:{x}:{y}:0x{PAPER},setsar=1[v];[v][1:v]overlay=format=gbrp[f];"
-                     f"[2:v]format=rgba{'' if same else ',fade=in:d=0.3:alpha=1'}[c];[f][c]overlay=format=gbrp[g];"
+                     f"[2:v]format=rgba{'' if same else ',fade=in:d=0.3:alpha=1'}[c];[f][c]overlay=format=gbrp[g];{side}"
                      f"color=0x{INK}:s={W}x6:r={FPS},format=gbrp[p];"
-                     f"[g][p]overlay=x='-{W}+{W}*({starts[i]:.3f}+t)/{total:.3f}':y={H - 6}:format=gbrp:shortest=0,{YUV}[o]")
+                     f"[{last}][p]overlay=x='-{W}+{W}*({starts[i]:.3f}+t)/{total:.3f}':y={H - 6}:format=gbrp:shortest=0,{YUV}[o]")
             loop = ("-loop", "1", "-framerate", str(FPS), "-i")
             ff("-ss", str(s["from"]), "-t", str(s["to"] - s["from"]), "-i", str(s["raw"]), *loop, str(frames[s["tab"]]),
-               *loop, str(caps[i]), "-filter_complex", graph, "-map", "[o]", *ENC, "-t", f"{d:.3f}", str(f))
+               *loop, str(caps[i]), *(a for k in shown for a in (*loop, str(panels[k]))), "-filter_complex", graph, "-map", "[o]", *ENC, "-t", f"{d:.3f}", str(f))
             return f
 
         with cf.ThreadPoolExecutor(6) as ex:
             clips = list(ex.map(clip, range(len(segs))))
         if only is None:
-            a, b = cards(work, plan)
-            clips = [card_clip(a, TITLE_S, work / "title.mp4"), *clips, card_clip(b, END_S, work / "end.mp4")]
+            length = {"title": TITLE_S, "flow": FLOW_S, "ppa": PPA_S, "end": END_S}
+            c = {k: card_clip(v, length[k], work / f"{k}.mp4") for k, v in cards(work, plan).items()}
+            clips = [c[k] for k in ("title", "flow") if k in c] + clips + [c[k] for k in ("ppa", "end") if k in c]
         (work / "list.txt").write_text("".join(f"file '{c}'\n" for c in clips))
         ff("-f", "concat", "-safe", "0", "-i", str(work / "list.txt"), "-c", "copy", "-movflags", "+faststart", str(out))
     print(f"{out}  {ffprobe(out)['d']:.0f} s, from {info['d']:.0f} s")
@@ -462,7 +596,7 @@ def main() -> int:
         for i, s in enumerate(plan["segments"]):
             print(f"{i:2} {s['from']:7.1f}-{s['to']:7.1f}  {s['speed']:>4g}×  {out:5.1f}  {s['caption']}  | {s['note']}")
             out += (s["to"] - s["from"]) / s["speed"]
-        print(f"{n.output}: {out:.0f} s + title {TITLE_S} s + end {END_S} s")
+        print(f"{n.output}: {out:.0f} s + cards {TITLE_S + FLOW_S + END_S} s")
         return 0
     render(json.loads(n.plan.read_text()), n.output, {int(i) for i in n.only.split(",")} if n.only else None)
     return 0

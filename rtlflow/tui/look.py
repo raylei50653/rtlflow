@@ -131,6 +131,10 @@ def vivado_tiles(v: dict[str, Any]) -> Table:
     cells = [tile("Fmax", num(v.get("fmax_mhz"), ".0f"), "MHz", CYAN),
              tile("slack (WNS)", num(timing.get("wns"), "+.2f"), f"ns at {v.get('clock_ns')} ns", GREEN if met else RED),
              tile("LUT", num(util.get("lut"), ".0f"), "", BLUE), tile("flip-flops", num(util.get("ff"), ".0f"), "", BLUE)]
+    if uw := (v.get("power") or {}).get("dynamic_uw"):
+        cells.append(tile("dynamic power", *((f"{uw:.0f}", "µW") if uw < 1000 else (f"{uw / 1000:.1f}", "mW")), AMBER))
+    if v.get("fom"):
+        cells.append(tile("FOM", f"{v['fom']:.0f}", "MHz/(mW·cell)", CYAN))
     for _ in cells:
         g.add_column(ratio=1)
     g.add_row(*cells)
