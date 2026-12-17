@@ -18,3 +18,22 @@ def test_tui_mounts_and_switches_tabs():
             await pilot.press("escape")
 
     asyncio.run(drive())
+
+
+def test_waveform_edges_line_up_in_an_indented_fence() -> None:
+    import io
+
+    from rich.console import Console
+    from rich.markdown import Markdown
+
+    from rtlflow.tui import look
+
+    md = '1. Example\n\n   ```wavedrom\n   {"signal": [{"name": "clk1", "wave": "0101"}, {}, {"name": "sel", "wave": "0.1."}]}\n   ```\n'
+    for text in (md, md.replace("1. Example\n\n", "Example\n\n"), md.replace("   ", "")):
+        console = Console(width=80, file=io.StringIO())
+        console.print(Markdown(look.draw_waves(text)))
+        lines = console.file.getvalue().split("\n")
+        pairs = [(a, b) for a, b in zip(lines, lines[1:]) if "┘" in b]
+        assert len(pairs) == 2
+        for a, b in pairs:
+            assert [i for i, c in enumerate(a) if c in "┌┐"] == [i for i, c in enumerate(b) if c in "┘└"]

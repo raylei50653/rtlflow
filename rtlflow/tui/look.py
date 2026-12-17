@@ -139,7 +139,7 @@ def vivado_tiles(v: dict[str, Any]) -> Table:
 
 # ---------------------------------------------------------------- WaveDrom
 
-FENCE_RE = re.compile(r"```wavedrom\s*\n(.*?)```", re.DOTALL)
+FENCE_RE = re.compile(r"^([ \t]*)```wavedrom[ \t]*\n(.*?)```", re.DOTALL | re.MULTILINE)
 SIGNAL_RE = re.compile(r"\{([^{}]*)\}")
 FIELD_RE = re.compile(r"""["']?\b(name|wave|period)\b["']?\s*:\s*(?:["']([^"']*)["']|([\d.]+))""")
 
@@ -164,7 +164,7 @@ def draw_waves(markdown: str) -> str:
     """Replace WaveDrom source, which a terminal cannot show, with the waveform it describes."""
     def drawn(m: re.Match[str]) -> str:
         signals: list[tuple[str, str, int] | None] = []  # None: WaveDrom's {} spacer
-        for s in SIGNAL_RE.findall(m[1]):
+        for s in SIGNAL_RE.findall(m[2]):
             f = {k: a or b for k, a, b in FIELD_RE.findall(s)}
             if f.get("name") and set(f.get("wave", "x")) <= set("01lh."):
                 signals.append((f["name"], f["wave"], max(1, round(2 * float(f.get("period") or 1)))))
@@ -175,6 +175,8 @@ def draw_waves(markdown: str) -> str:
         if not signals:
             return m[0]
         label = max(len(s[0]) for s in signals if s) + 3
-        return "```text\n" + "\n".join(waveform(*s, label) if s else "" for s in signals) + "\n```"
+        body = "\n".join(waveform(*s, label) if s else "" for s in signals)
+        # Markdown takes the fence's own indentation off every line, so every line needs it
+        return "\n".join(m[1] + line for line in f"```text\n{body}\n```".split("\n"))
 
     return FENCE_RE.sub(drawn, markdown)
