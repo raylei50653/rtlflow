@@ -2,8 +2,9 @@
 
 Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
 [ACE-RTL](https://github.com/NVlabs/ACE-RTL) generator/reflector/coordinator loop
-→ [CVDP](https://github.com/NVlabs/cvdp_benchmark) cocotb harness (native, no Docker)
-→ Vivado OOC synthesis/implementation for PPA — driven from a Textual TUI.
+→ lint (iverilog + Verilator) → [CVDP](https://github.com/NVlabs/cvdp_benchmark) cocotb
+harness (native, no Docker) → Vivado OOC synthesis/implementation for PPA — driven from a
+Textual TUI.
 
 ## Status
 
@@ -12,6 +13,7 @@ Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
 | P0 | headless chain: gateway + ACE-RTL native runner + CVDP harness | working |
 | P1 | engine (state, events, detach) + Vivado OOC stage | working |
 | P2 | Textual TUI | working |
+| P2.5 | lint stage before simulation, lint-fix loop on the generator | working |
 | P3 | own designs + PPA feedback loop | – |
 
 ## Setup
@@ -28,17 +30,18 @@ rtlflow            # or: rtlflow tui
 
 ```
 ┌ status: LLM ● model busy/idle tok t/s │ runs active │ vivado running/queued │ RAM │ GPU ┐
-│ Runs (status, passed)   │ Tasks: status, iters, LLM min, tokens, vivado, LUT/FF/DSP, WNS, met │
+│ Runs (status, passed)   │ Tasks: status, iters, lint fixes, LLM min, tokens, vivado, PPA, met │
 │                         ├──────────────────────────────────────────────────────────────────┤
-│ Summary of the run      │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Sim │ 5 Vivado │ 6 Events       │
+│ Summary of the run      │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Lint/Sim │ 5 Vivado │ 6 Events  │
 └ n new run · x stop run · e open RTL in $EDITOR · r reload · 1-6 tabs · q quit ─────────────┘
 ```
 
 - **Live**: the LLM call in progress (role, tokens, t/s, thinking then answer), streamed
   from `runs/<id>/llm/`; follows the end unless you scroll up.
-- **RTL**: the passing candidate (or the latest one); **Sim**: the evaluator report of the
-  last failing iteration, i.e. what the reflector saw; **Vivado**: utilization, timing,
-  lint, latches and the critical path.
+- **Iterations**: lint rounds (`<iter>.<round>`) interleaved with simulated iterations.
+- **RTL**: the passing candidate (or the latest one); **Lint/Sim**: the newest lint round,
+  then the evaluator report of the last failing iteration, i.e. what the reflector saw;
+  **Vivado**: utilization, timing, lint, latches and the critical path.
 - **New run** starts `rtlflow run … --detach`; **Stop run** stops its systemd unit (the
   engine stops ACE-RTL and the run's Vivado jobs, and keeps finished results).
 - The TUI only reads run files and starts/stops units, so it can be closed and reopened
@@ -50,6 +53,7 @@ rtlflow            # or: rtlflow tui
 rtlflow run --cid cid003 --difficulty easy --limit 5              # foreground
 rtlflow run --cid cid003 --difficulty easy --limit 5 --detach     # systemd user unit rtlflow-run-<id>
 rtlflow run --cid cid016 --id cvdp_copilot_Carry_Lookahead_Adder_0005 --vivado synth --clock-ns 3
+rtlflow run --cid cid003 --limit 5 --lint off                     # A/B: ACE-RTL without the lint stage
 rtlflow runs                      # list runs
 rtlflow report <run>              # results.md: pass rate + PPA table
 rtlflow vivado <run> [--mode synth|impl] [--part ...] [--clock-ns ...]   # (re)run Vivado on passing designs
@@ -62,6 +66,35 @@ the launch script is started as the systemd user unit `rtlflow-llama-server`.
 Defaults are sized for one llama-server slot (`-np 1`): `--attempts 1 --workers 1`.
 ACE-RTL's own defaults (5 attempts × 4 datapoints) would only queue on that slot, and
 LLM cost can only be attributed to a task with one datapoint worker.
+
+## Lint stage
+
+Between generation and simulation, every candidate is linted on exactly what the harness
+compiles (`VERILOG_SOURCES`/`TOPLEVEL` from the row's `src/.env`, targets replaced by the
+candidate): `iverilog -g2012` (the harness's own compiler) and `verilator --lint-only -Wall`,
+about 0.1 s together.
+
+```
+generator → postprocess → lint ──blocked──► generator again, lint report as guidance
+                           ▲                 (no reflector/coordinator, no thinking)
+                           └─────────────────┘  at most [lint].max_fix_rounds rounds
+                           │ clean / warnings only / rounds used up
+                           ▼
+                         CVDP sim → fail → reflector/coordinator (+ lint warnings in the report)
+```
+
+- **Blocks**: any iverilog or Verilator error, ACE's own preflight rejections, and the
+  Verilator warnings in `[lint].block_warnings` (`UNDRIVEN MULTIDRIVEN LATCH IMPLICIT
+  PINMISSING BLKANDNBLK`). Everything else (`UNUSED*`, `WIDTH*`, `BLKSEQ`, ...) is advisory
+  and only appended to the evaluator report when simulation fails.
+- Calibrated on the candidates of the runs so far: it blocked none of the 12 that passed
+  simulation, both compile failures, and one functional failure iverilog let through
+  (an input port declared `output`, i.e. `UNDRIVEN`).
+- Fix rounds are not ACE iterations. A failed or no-op fix sends the last candidate to
+  simulation; so does a candidate still blocked after the last round.
+- It is added by `rtlflow.ace_runner`, which runs ACE-RTL's native runner with three
+  functions patched at import (ACE attempts are `spawn`ed processes, which re-import it);
+  `external/ACE-RTL` stays an untouched pinned checkout.
 
 ## Vivado stage
 
@@ -86,7 +119,8 @@ jobs run, each waits for `[vivado].min_free_gb` free Windows RAM.
 ## How the pieces connect
 
 ```
-rtlflow.run ──► ACE-RTL ace_cvdp_native_runner.py  (subprocess, workspace = this repo)
+rtlflow.run ──► rtlflow.ace_runner = ACE-RTL native runner + lint stage
+                 │  (subprocess, workspace = this repo)
                  │  generator / reflector / coordinator calls
                  │  NVIDIA_BASE_URL=http://127.0.0.1:<port>/v1, model=nvidia/rtlflow-<role>
                  ▼
@@ -113,9 +147,11 @@ env, then Verilator from `[tools].extra_path`.
 runs/<run_id>/
   run.json       args, config, llama-server props, repo revisions, tool versions
   state.json     current state of every task (atomic snapshots; the TUI reads this)
-  events.jsonl   run_* / task_* / iteration / llm_* / vivado_* history
+  events.jsonl   run_* / task_* / lint / iteration / llm_* / vivado_* history
   llm/           <call>.content.txt, <call>.reasoning.txt (written while streaming)
   ace/<ace-run>/ ACE-RTL artifacts: datapoints/<id>/attempt_N/iter_NN/, summary.json, results.md
+                   iter_NN/lint/round_K/  lint.json, iverilog.log, verilator.log, src/ of candidate K,
+                                          plus candidate/ and generator.response.* if a fix replaced it
   ace.log
   results.json, results.md
 ```

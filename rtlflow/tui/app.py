@@ -33,6 +33,7 @@ from textual.screen import ModalScreen
 from textual.widgets import (Button, DataTable, Footer, Header, Input, Label, RichLog, Select, Static,
                              TabbedContent, TabPane)
 
+from rtlflow import ace_artifacts as aa
 from rtlflow import config
 from rtlflow import state as state_mod
 from rtlflow.tui import data
@@ -45,7 +46,8 @@ VIVADO_STATUS = {"pending": ("–", "grey50"), "queued": ("queued", "grey62"), "
                  "skipped": ("–", "grey50"), "error": ("error", "red")}
 EVENT_STYLE = {"run_start": "bold", "run_end": "bold", "task_start": "yellow", "task_end": "bold yellow",
                "iteration": "white", "llm_start": "grey50", "llm_end": "grey62", "vivado_start": "cyan",
-               "vivado_end": "bold cyan"}
+               "vivado_end": "bold cyan", "lint": "magenta"}
+LINT_STYLE = {"CLEAN": "green", "WARN": "yellow", "BLOCK": "red", "UNAVAILABLE": "grey50"}
 
 
 def short_task(tid: str) -> str:
@@ -62,6 +64,10 @@ def fmt_event(e: dict[str, Any]) -> Text:
         body = f"{e.get('role')} {e.get('id')} prompt {e.get('prompt_chars')} chars"
     elif kind == "iteration":
         body = f"{short_task(e['id'])} a{e['attempt']} i{e['iteration']} {e['verdict']} ({e['stage']})"
+    elif kind == "lint":
+        counts = f" {e['blocking']}/{e['advisory']}" if e.get("blocking") is not None else ""
+        body = (f"{short_task(e['id'])} a{e['attempt']} i{e['iteration']} round {e['round']} {e['status']}{counts}"
+                + (f" {e['detail']}" if e.get("detail") else ""))
     elif kind in ("task_start", "task_end", "vivado_start"):
         body = short_task(e.get("id", "")) + "".join(
             f" {k}={e[k]}" for k in ("passed", "iterations", "top", "index", "total") if k in e)
@@ -120,6 +126,10 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
                 yield Label("vivado")
                 yield Select([("impl (place & route)", "impl"), ("synth only", "synth"), ("off", "off")],
                              value="impl", allow_blank=False, id="vivado")
+                yield Label("lint")
+                yield Select([("on (fix lint before sim)", "on"), ("off", "off")],
+                             value="on" if config.get("lint", "enabled", True) else "off", allow_blank=False,
+                             id="lint")
                 yield Label("clock ns")
                 yield Input(str(config.get("vivado", "clock_ns", 4.0)), id="clock", type="number")
                 yield Label("name")
@@ -139,7 +149,7 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
     def start(self) -> None:
         val = lambda wid: self.query_one(f"#{wid}").value  # noqa: E731
         argv = ["--cid", str(val("cid")), "--max-iterations", val("max_iter") or "10",
-                "--attempts", val("attempts") or "1", "--vivado", str(val("vivado"))]
+                "--attempts", val("attempts") or "1", "--vivado", str(val("vivado")), "--lint", str(val("lint"))]
         if val("difficulty"):
             argv += ["--difficulty", str(val("difficulty"))]
         ids = [i.strip() for i in val("ids").split(",") if i.strip()]
@@ -225,7 +235,7 @@ class RtlflowApp(App):
                         yield DataTable(id="iter-table", cursor_type="row", zebra_stripes=True)
                     with TabPane("3 RTL", id="rtl"):
                         yield VerticalScroll(Static(id="rtl-text"))
-                    with TabPane("4 Sim", id="sim"):
+                    with TabPane("4 Lint/Sim", id="sim"):
                         yield VerticalScroll(Static(id="sim-text"))
                     with TabPane("5 Vivado", id="viv"):
                         yield VerticalScroll(Static(id="viv-text"))
@@ -242,7 +252,7 @@ class RtlflowApp(App):
         self.query_one("#summary", Static).border_title = "Summary"
         tasks = self.query_one("#tasks", DataTable)
         tasks.border_title = "Tasks"
-        for label, key in [("", "st"), ("task", "task"), ("diff", "diff"), ("it", "it"), ("LLM", "llm"),
+        for label, key in [("", "st"), ("task", "task"), ("diff", "diff"), ("it", "it"), ("fix", "fix"), ("LLM", "llm"),
                            ("tok", "tok"), ("vivado", "viv"), ("LUT", "lut"), ("FF", "ff"), ("DSP", "dsp"),
                            ("WNS ns", "wns"), ("met", "met")]:
             tasks.add_column(label, key=key)
@@ -399,11 +409,14 @@ class RtlflowApp(App):
             vl, vs = VIVADO_STATUS.get(v.get("status", "pending"), (v.get("status", "–"), ""))
             viv = Text(vl, style=vs)
         n_iter = t.get("n_iterations") or len(t.get("iterations", []))
+        lints = t.get("lint") or []
+        fixes = aa.lint_fixes(lints)
+        fix = Text(str(fixes), style="yellow" if fixes else "grey50") if lints else "–"
         llm = t.get("llm") or {}
         wns = timing.get("wns")
         num = lambda x: "–" if x is None else f"{x:.0f}"  # noqa: E731
         return (
-            Text(label, style=style), short_task(tid), t.get("difficulty") or "", str(n_iter or "–"),
+            Text(label, style=style), short_task(tid), t.get("difficulty") or "", str(n_iter or "–"), fix,
             f"{(llm.get('seconds') or 0) / 60:.1f}m", f"{(llm.get('completion_tokens') or 0) / 1000:.1f}k", viv,
             num(util.get("lut")), num(util.get("ff")), num(util.get("dsp")),
             "–" if wns is None else f"{wns:+.3f}" + ("ᶜ" if v.get("combinational") else ""),
@@ -451,7 +464,8 @@ class RtlflowApp(App):
         if not self.st or not self.task_id or self.task_id not in self.st["tasks"]:
             return
         t = self.st["tasks"][self.task_id]
-        key = (self.task_id, len(t.get("iterations", [])), t["status"], (t.get("vivado") or {}).get("status"))
+        key = (self.task_id, len(t.get("iterations", [])), len(t.get("lint") or []), t["status"],
+               (t.get("vivado") or {}).get("status"))
         if key == self.detail_key and not force:
             return
         self.detail_key = key
@@ -468,10 +482,18 @@ class RtlflowApp(App):
         table = self.query_one("#iter-table", DataTable)
         table.clear()
         t0 = t.get("started") or 0
-        for it in t.get("iterations", []):
-            table.add_row(str(it["attempt"]), str(it["iteration"]),
-                          Text(it["verdict"], style="green" if it["verdict"] == "PASS" else "red"),
-                          it["stage"], f"+{(it['ts'] - t0) / 60:.1f}m" if t0 else "")
+        at = lambda ts: f"+{(ts - t0) / 60:.1f}m" if t0 else ""  # noqa: E731
+        rows = [(it["ts"], 1, it) for it in t.get("iterations", [])] + [(lt["ts"], 0, lt) for lt in t.get("lint") or []]
+        for _, is_sim, it in sorted(rows, key=lambda r: (r[0], r[1])):
+            if is_sim:
+                table.add_row(str(it["attempt"]), str(it["iteration"]),
+                              Text(it["verdict"], style="green" if it["verdict"] == "PASS" else "red"),
+                              it["stage"], at(it["ts"]))
+            else:
+                counts = f"{it['blocking']}/{it['advisory']} " if it.get("blocking") is not None else ""
+                table.add_row(str(it["attempt"]), f"{it['iteration']}.{it['round']}",
+                              Text(f"lint {it['status']}", style=LINT_STYLE.get(it["status"], "grey62")),
+                              Text(counts + (it.get("detail") or ""), style="grey62"), at(it["ts"]))
 
     def render_rtl(self) -> None:
         assert self.st and self.task_id
@@ -492,12 +514,27 @@ class RtlflowApp(App):
     def render_sim(self) -> None:
         assert self.st and self.task_id
         it, text = data.latest_report(self.st, self.task_id)
+        lint_dir, lt = data.latest_lint(self.st, self.task_id)
         out = self.query_one("#sim-text", Static)
-        if not text:
-            out.update(Text("no evaluator report (no failing iteration yet)", style="grey50"))
+        parts: list[Any] = []
+        if lt and lint_dir is not None:
+            iter_dir = lint_dir.parents[1]
+            parts += [Text.assemble((f"lint: {iter_dir.parent.name} {iter_dir.name} {lint_dir.name}  ", "bold"),
+                                    (lt["status"].upper(), LINT_STYLE.get(lt["status"].upper(), "")),
+                                    (f"  {lt['n_blocking']} blocking · {lt['n_advisory']} advisory", "grey62"))]
+            for d in lt.get("diags", [])[:30]:
+                loc = f"{d['file']}:{d['line']}" if d.get("file") and d.get("line") else (d.get("file") or "-")
+                parts.append(Text.assemble(("✘ " if d.get("blocking") else "· ", "red" if d.get("blocking") else "grey50"),
+                                           (f"{d['tool']} ", "grey62"), (f"{d.get('code') or d['severity']} ", "bold"),
+                                           f"{loc}: {d['message']}"))
+            parts.append(Rule(style="grey50"))
+        if text and it is not None:
+            parts += [Text(f"evaluator report: {it.parent.name} {it.name}", style="bold"), Rule(style="grey50"),
+                      Text(text)]
+        if not parts:
+            out.update(Text("no lint or evaluator report yet", style="grey50"))
             return
-        out.update(Group(Text(f"evaluator report: {it.parent.name} {it.name}", style="bold"), Rule(style="grey50"),
-                         Text(text)))
+        out.update(Group(*parts))
 
     def render_vivado(self, t: dict[str, Any]) -> None:
         v = t.get("vivado") or {}

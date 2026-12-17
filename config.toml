@@ -29,9 +29,34 @@ temperature = 1.0
 top_p = 0.95
 top_k = 20
 
+# pi agent sessions (read/edit/write + lint/simulate tools), model nvidia/rtlflow-agent.
+[llm.roles.agent]
+thinking = true
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
 [tools]
 # Prepended to PATH for every harness/ACE-RTL process (after the project .venv/bin).
 extra_path = ["~/.local/opt/verilator/bin"]
+
+[lint]
+# Between generation and simulation (rtlflow.ace_runner): iverilog -g2012 (the harness's
+# compiler) + Verilator --lint-only -Wall on exactly what the harness compiles.
+# A candidate is blocked by any error, or by a Verilator warning in block_warnings; blocking
+# issues go straight back to the generator (no reflector/coordinator) for at most
+# max_fix_rounds rounds, then it is simulated anyway. Other warnings are appended to the
+# evaluator report the reflector reads. `rtlflow run --lint off` skips the stage.
+enabled = true
+max_fix_rounds = 3
+# lines: a fix round shows the generator the candidate as a numbered listing and applies the
+#   <replace lines="A-B">/<insert after="N"> edits it returns; an answer without usable edits
+#   falls back to asking for the whole file in the same round (EDITFAIL in the lint history).
+# full: the generator rewrites the whole file every round (ACE's own output contract).
+fix_mode = "lines"
+block_warnings = ["UNDRIVEN", "MULTIDRIVEN", "LATCH", "IMPLICIT", "PINMISSING", "BLKANDNBLK"]
+ignore_warnings = ["DECLFILENAME", "UNUSEDPARAM", "PINCONNECTEMPTY", "GENUNNAMED", "EOFNEWLINE"]
+timeout_s = 60
 
 [vivado]
 root = "/mnt/c/AMDDesignTools/2025.2/Vivado"

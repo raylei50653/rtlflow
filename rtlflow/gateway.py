@@ -32,7 +32,7 @@ from rtlflow import config
 from rtlflow.events import EventLog
 
 MODEL_PREFIX = "nvidia/rtlflow-"
-ROLES = ("generator", "reflector", "coordinator")
+ROLES = ("generator", "reflector", "coordinator", "agent")  # agent: a pi session driving its own tools
 PROVIDER_ONLY_FIELDS = ("reasoning_budget", "reasoning_effort")
 
 

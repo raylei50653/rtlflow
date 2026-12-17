@@ -3,14 +3,15 @@
     rtlflow run --cid cid003 --difficulty easy --limit 5            # foreground
     rtlflow run --cid cid003 --difficulty easy --limit 5 --detach   # systemd user unit
 
-It starts the LLM gateway, runs ACE-RTL's native runner as a subprocess, follows
-its progress, and sends every passing design to the Vivado OOC stage while the
-next datapoint is being generated.
+It starts the LLM gateway, runs ACE-RTL's native runner as a subprocess (through
+rtlflow.ace_runner, which adds the lint stage before simulation), follows its
+progress, and sends every passing design to the Vivado OOC stage while the next
+datapoint is being generated.
 
 runs/<run_id>/
     run.json       frozen arguments, config, llama-server props, repo revisions, tool versions
     state.json     current state of every task (atomic snapshots; what the TUI reads)
-    events.jsonl   history: run_*, task_*, iteration, llm_*, vivado_*
+    events.jsonl   history: run_*, task_*, lint, iteration, llm_*, vivado_*
     llm/           live content/reasoning text per LLM call
     ace/           ACE-RTL outputs root
     ace.log        ACE-RTL stdout/stderr
@@ -115,7 +116,7 @@ def select_rows(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 def ace_command(args: argparse.Namespace, ace_out: Path, ids: list[str]) -> list[str]:
     cmd = [
-        str(config.VENV_BIN / "python"), str(config.ACE_SCRIPTS / "ace_cvdp_native_runner.py"),
+        str(config.VENV_BIN / "python"), "-m", "rtlflow.ace_runner",  # ACE's native runner + lint stage
         "--workspace", str(config.ROOT),
         "--cvdp-repo", str(config.CVDP_REPO),
         "--dataset", str(args.dataset.resolve()),
@@ -134,7 +135,7 @@ def ace_command(args: argparse.Namespace, ace_out: Path, ids: list[str]) -> list
     return cmd
 
 
-def ace_env(port: int) -> dict[str, str]:
+def ace_env(port: int, lint: bool = True, lint_fix: str | None = None) -> dict[str, str]:
     env = config.tool_env()
     env.pop("ACE_RTL_LLM_SCRIPT", None)
     env.update({
@@ -143,7 +144,10 @@ def ace_env(port: int) -> dict[str, str]:
         "ACE_RTL_MAX_TOKENS": str(config.get("llm", "max_tokens", 16384)),
         "ACE_RTL_STREAM": "1",
         "PYTHONUNBUFFERED": "1",
+        "RTLFLOW_LINT_ENABLED": "1" if lint else "0",
     })
+    if lint_fix:
+        env["RTLFLOW_LINT_FIX_MODE"] = lint_fix
     return env
 
 
@@ -179,7 +183,16 @@ class Engine:
     # -- ACE stdout ----------------------------------------------------------
     def on_ace_line(self, line: str) -> None:
         line = line.rstrip("\n")
-        if m := aa.RUN_DIR_RE.match(line):
+        if m := aa.LINT_RE.match(line):
+            lt = {"attempt": int(m["attempt"]), "iteration": int(m["iter"]), "round": int(m["round"]),
+                  "status": m["status"], "blocking": int(m["nb"]) if m["nb"] else None,
+                  "advisory": int(m["na"]) if m["na"] else None, "detail": (m["rest"] or "").strip(" ()"),
+                  "ts": time.time()}
+            with self.state.lock:
+                self.state.task(m["id"]).setdefault("lint", []).append(lt)
+                self.state.save()
+            self.events.emit("lint", id=m["id"], **lt)
+        elif m := aa.RUN_DIR_RE.match(line):
             self.state.update(ace_run_dir=m["dir"])
         elif m := aa.DATAPOINT_RE.match(line):
             tid = m["id"]
@@ -269,14 +282,17 @@ class Engine:
         cmd = ace_command(self.args, self.ace_out, self.ids)
         self.state.update(status="running", gateway_port=port)
         self.events.emit("run_start", run_id=self.run_id, cid=self.args.cid, ids=self.ids, gateway_port=port)
-        self.log(f"run {self.run_id}: {len(self.ids)} task(s), gateway :{port}, vivado {self.args.vivado}")
+        self.log(f"run {self.run_id}: {len(self.ids)} task(s), gateway :{port}, lint {self.args.lint} "
+                 f"(fix: {self.args.lint_fix}), vivado {self.args.vivado}")
 
         rc: int | None = None
         status = "done"
         try:
             with (self.run_dir / "ace.log").open("w", encoding="utf-8", buffering=1) as ace_log:
-                self.proc = subprocess.Popen(cmd, cwd=config.ROOT, env=ace_env(port), stdout=subprocess.PIPE,
-                                             stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+                env = ace_env(port, self.args.lint == "on", self.args.lint_fix)
+                self.proc = subprocess.Popen(cmd, cwd=config.ROOT, env=env,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                             start_new_session=True)
                 watcher = threading.Thread(target=self._watch, daemon=True, name="watch")
                 watcher.start()
                 assert self.proc.stdout is not None
@@ -333,6 +349,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--attempts", type=int, default=1, help="parallel attempts per datapoint (ACE default 5)")
     p.add_argument("--workers", type=int, default=1, help="datapoints in parallel (ACE default 4)")
     p.add_argument("--max-iterations", type=int, default=10)
+    p.add_argument("--lint", choices=["on", "off"], default="on" if config.get("lint", "enabled", True) else "off",
+                   help="lint each candidate before simulation; blocking issues go back to the generator")
+    p.add_argument("--lint-fix", choices=["lines", "full"], default=config.get("lint", "fix_mode", "lines"),
+                   help="lint-fix rounds: generator edits numbered lines, or rewrites the whole file")
     p.add_argument("--vivado", choices=["off", "synth", "impl"], default="impl")
     p.add_argument("--part", default=None)
     p.add_argument("--clock-ns", type=float, default=None)

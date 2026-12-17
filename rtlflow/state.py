@@ -19,6 +19,7 @@ def _blank_task(meta: dict[str, Any]) -> dict[str, Any]:
         "category": meta.get("category"), "difficulty": meta.get("difficulty"),
         "status": "queued",  # queued | running | passed | failed | stopped
         "iterations": [],    # {attempt, iteration, verdict, stage, ts}
+        "lint": [],          # {attempt, iteration, round, status, blocking, advisory, detail, ts}
         "llm": {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0},
         "started": None, "ended": None,
         "vivado": {"status": "pending"},  # pending | queued | running | done | error | skipped

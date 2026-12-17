@@ -7,6 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from rtlflow import ace_artifacts as aa
 from rtlflow import state as state_mod
 
 
@@ -16,13 +17,15 @@ def build(run_dir: Path) -> dict[str, Any]:
     tasks = []
     groups: dict[str, dict[str, int]] = defaultdict(lambda: {"tasks": 0, "passed": 0})
     totals = {"tasks": 0, "passed": 0, "failed": 0, "stopped": 0, "vivado_done": 0, "timing_met": 0,
-              "llm_seconds": 0.0, "completion_tokens": 0}
+              "llm_seconds": 0.0, "completion_tokens": 0, "lint_fixes": 0}
     for tid, t in st["tasks"].items():
         v = t.get("vivado") or {}
         util, timing = v.get("util") or {}, v.get("timing") or {}
         row = {
             "id": tid, "category": t.get("category"), "difficulty": t.get("difficulty"), "status": t["status"],
             "iterations": t.get("n_iterations", len(t.get("iterations", []))),
+            "lint_rounds": len(t.get("lint") or []) if "lint" in t else None,
+            "lint_fixes": aa.lint_fixes(t.get("lint") or []) if "lint" in t else None,
             "llm_calls": t["llm"]["calls"], "llm_seconds": t["llm"]["seconds"],
             "completion_tokens": t["llm"]["completion_tokens"],
             "vivado_status": v.get("status"), "top": v.get("top"),
@@ -43,6 +46,7 @@ def build(run_dir: Path) -> dict[str, Any]:
         totals["timing_met"] += bool(row["met"])
         totals["llm_seconds"] += row["llm_seconds"] or 0
         totals["completion_tokens"] += row["completion_tokens"] or 0
+        totals["lint_fixes"] += row["lint_fixes"] or 0
     totals["pass_rate"] = round(totals["passed"] / totals["tasks"], 3) if totals["tasks"] else None
     wall = (st.get("ended") or 0) - (st.get("started") or 0)
     return {
@@ -66,6 +70,7 @@ def markdown(r: dict[str, Any]) -> str:
         + (f" ({t['pass_rate']:.0%})" if t["pass_rate"] is not None else "")
         + f" · Vivado done {t['vivado_done']} · timing met {t['timing_met']}"
         + f" · LLM {t['llm_seconds'] / 60:.1f} min, {t['completion_tokens']} output tokens"
+        + (f" · lint fixes {t['lint_fixes']}" if any(x.get("lint_rounds") for x in r["tasks"]) else "")
         + (f" · wall {r['wall_seconds'] / 60:.1f} min" if r.get("wall_seconds") else ""),
         "",
         f"Vivado: {vs.get('mode')} on {vs.get('part')} @ {vs.get('clock_ns')} ns "
@@ -75,14 +80,14 @@ def markdown(r: dict[str, Any]) -> str:
         "|---|---|",
         *[f"| {g} | {v['passed']}/{v['tasks']} |" for g, v in sorted(r["groups"].items())],
         "",
-        "| task | diff | result | iters | LLM min | out tok | LUT | FF | DSP | BRAM | WNS ns | Fmax MHz | met |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| task | diff | result | iters | lint fix | LLM min | out tok | LUT | FF | DSP | BRAM | WNS ns | Fmax MHz | met |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in r["tasks"]:
         met = {True: "✔", False: "✘"}.get(row["met"], row["vivado_status"] or "–")
         lines.append(
             f"| {row['id'].removeprefix('cvdp_copilot_')} | {row['difficulty']} | {row['status']} | {row['iterations']} "
-            f"| {row['llm_seconds'] / 60:.1f} | {row['completion_tokens']} | {_f(row['lut'], '{:.0f}')} "
+            f"| {_f(row.get('lint_fixes'))} | {row['llm_seconds'] / 60:.1f} | {row['completion_tokens']} | {_f(row['lut'], '{:.0f}')} "
             f"| {_f(row['ff'], '{:.0f}')} | {_f(row['dsp'], '{:.0f}')} | {_f(row['bram'])} | {_f(row['wns'], '{:.3f}')} "
             f"| {_f(row['fmax_mhz'], '{:.0f}')}{' (comb)' if row['combinational'] else ''} | {met} |")
     return "\n".join(lines) + "\n"

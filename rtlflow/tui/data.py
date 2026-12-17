@@ -124,6 +124,21 @@ def latest_report(st: dict[str, Any], tid: str) -> tuple[Path | None, str]:
     return None, ""
 
 
+def latest_lint(st: dict[str, Any], tid: str) -> tuple[Path | None, dict[str, Any] | None]:
+    """The newest lint round of a task: (iter_NN/lint/round_K, lint.json)."""
+    dp = datapoint_dir(st, tid)
+    if dp is None:
+        return None, None
+    files = sorted(dp.glob("attempt_*/iter_*/lint/round_*/lint.json"),
+                   key=lambda f: (f.parents[3].name, f.parents[2].name, int(f.parent.name.removeprefix("round_"))))
+    for f in reversed(files):
+        try:
+            return f.parent, json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):  # being written
+            continue
+    return None, None
+
+
 def vivado_report(task: dict[str, Any], name: str) -> str:
     v = task.get("vivado") or {}
     for base in (Path("~/.cache/rtlflow/vivado").expanduser() / str(v.get("key", "")), Path(v.get("job_dir", ""))):
