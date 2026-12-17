@@ -50,7 +50,7 @@ def build(run_dir: Path) -> dict[str, Any]:
     totals["pass_rate"] = round(totals["passed"] / totals["tasks"], 3) if totals["tasks"] else None
     wall = (st.get("ended") or 0) - (st.get("started") or 0)
     return {
-        "run_id": st.get("run_id"), "status": st.get("status"), "wall_seconds": round(wall, 1) if wall > 0 else None,
+        "run_id": st.get("run_id"), "replay_of": (st.get("replay") or {}).get("source"), "status": st.get("status"), "wall_seconds": round(wall, 1) if wall > 0 else None,
         "vivado_settings": run.get("vivado_settings"), "args": run.get("args"),
         "totals": totals, "groups": dict(groups), "tasks": tasks,
     }
@@ -66,6 +66,7 @@ def markdown(r: dict[str, Any]) -> str:
     lines = [
         f"# rtlflow run {r['run_id']} ({r['status']})",
         "",
+        *([f"Replay of {r['replay_of']}: recorded results, nothing was run again.", ""] if r.get("replay_of") else []),
         f"Passed **{t['passed']}/{t['tasks']}**"
         + (f" ({t['pass_rate']:.0%})" if t["pass_rate"] is not None else "")
         + f" · Vivado done {t['vivado_done']} · timing met {t['timing_met']}"

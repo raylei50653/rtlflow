@@ -3,6 +3,7 @@
     rtlflow [tui]              the TUI
     rtlflow run ...            run ACE-RTL + Vivado on CVDP rows (see `rtlflow run -h`)
     rtlflow runs               list runs and their state
+    rtlflow replay RUN         play a finished run back in the TUI (see `rtlflow replay -h`)
     rtlflow report RUN         print (and rewrite) results for a run
     rtlflow vivado RUN         (re)run the Vivado stage on a run's passing designs
     rtlflow golden DATASET     check the native harness with reference solutions
@@ -16,7 +17,7 @@ import json
 import sys
 from pathlib import Path
 
-from rtlflow import config
+from rtlflow import config, replay
 
 
 def _run_dir(name: str) -> Path:
@@ -24,6 +25,8 @@ def _run_dir(name: str) -> Path:
     if p.is_dir():
         return p.resolve()
     hits = sorted(config.RUNS.glob(f"*{name}*"))
+    if not name.startswith(replay.PREFIX):  # a replay never stands in for the run it plays
+        hits = [h for h in hits if not replay.is_replay(h.name)]
     if not hits:
         raise SystemExit(f"no run matches {name!r}")
     return hits[-1]
@@ -61,6 +64,8 @@ def cmd_vivado(args: argparse.Namespace) -> int:
     from rtlflow import report, state, vivado
 
     run_dir = _run_dir(args.run)
+    if replay.is_replay(run_dir.name):
+        raise SystemExit(f"{run_dir.name} is a replay; run Vivado on the original run")
     st = state.load(run_dir)
     s = vivado.Settings(mode=args.mode, **({"part": args.part} if args.part else {}),
                         **({"clock_ns": args.clock_ns} if args.clock_ns else {}))
@@ -114,6 +119,8 @@ def main() -> int:
         from rtlflow import run
 
         return run.main(argv[1:])
+    if argv and argv[0] == "replay":
+        return replay.main(argv[1:], _run_dir)
     if argv and argv[0] == "golden":
         from rtlflow import golden_check
 
@@ -124,6 +131,7 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tui", help="the TUI (default)")
     sub.add_parser("run", help="see rtlflow run -h")
+    sub.add_parser("replay", help="see rtlflow replay -h")
     sub.add_parser("golden", help="see rtlflow golden -h")
     sub.add_parser("runs").set_defaults(fn=cmd_runs)
     r = sub.add_parser("report")

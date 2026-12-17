@@ -8,6 +8,7 @@ no state of its own that a restart could lose.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 import urllib.request
@@ -18,7 +19,7 @@ from typing import Any
 
 import psutil
 
-from rtlflow import config, llm_server
+from rtlflow import config, llm_server, replay
 from rtlflow import state as state_mod
 
 ACTIVE = {"starting", "running", "vivado", "finishing"}
@@ -93,7 +94,7 @@ def candidate_files(iter_dir: Path) -> dict[str, str]:
     if not root.exists():
         return {}
     return {str(f.relative_to(root)): f.read_text(errors="replace")
-            for f in sorted(root.rglob("*")) if f.is_file()}
+            for f in sorted(root.rglob("*")) if f.is_file() and f.suffix != ".raw"}  # .raw: ACE's unprocessed copy
 
 
 def best_iteration(st: dict[str, Any], tid: str) -> Path | None:
@@ -105,7 +106,7 @@ def best_iteration(st: dict[str, Any], tid: str) -> Path | None:
         d = dp / f"attempt_{c['attempt']}" / f"iter_{int(c['iteration']):02d}"
         if d.exists():
             return d
-    iters = iteration_dirs(dp)
+    iters = [d for d in iteration_dirs(dp) if (d / "candidate").exists()]
     return iters[-1] if iters else None
 
 
@@ -188,6 +189,10 @@ def gateway_active(port: int | None) -> list[dict[str, Any]]:
 
 # ---------------------------------------------------------------- llama-server and host
 
+def model_name(gguf: str) -> str:
+    return gguf.split("-UD-")[0].split(".gguf")[0]
+
+
 class LlamaProbe:
     """Health, slot activity and a decode rate from successive /slots samples."""
 
@@ -197,12 +202,13 @@ class LlamaProbe:
 
     def sample(self) -> dict[str, Any]:
         ok, detail = llm_server.health(timeout=0.5)
+        detail = "offline" if detail.startswith("unreachable") else "loading model" if "503" in detail else detail
         out: dict[str, Any] = {"ok": ok, "detail": detail.strip()[:60], "busy": False, "decoded": None, "tps": None}
         if not ok:
             self._last = None
             return out
         if not self.model:
-            self.model = Path(llm_server.props().get("model_path", "")).name.split("-UD-")[0].split(".gguf")[0]
+            self.model = model_name(Path(llm_server.props().get("model_path", "")).name)
         out["model"] = self.model
         try:
             with urllib.request.urlopen(f"{llm_server.root_url()}/slots", timeout=0.5) as r:
@@ -256,10 +262,37 @@ def dataset_index(path: Path | None = None) -> dict[str, Counter[str]]:
     return idx
 
 
-def start_run(argv: list[str]) -> tuple[bool, str]:
-    r = subprocess.run([str(config.VENV_BIN / "rtlflow"), "run", *argv, "--detach"], capture_output=True,
+def start_detached(argv: list[str]) -> tuple[bool, str]:
+    """`rtlflow <argv> --detach`: (ok, output). The first output line names the unit."""
+    r = subprocess.run([str(config.VENV_BIN / "rtlflow"), *argv, "--detach"], capture_output=True,
                        text=True, cwd=config.ROOT, timeout=30)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+def started_run(output: str) -> str | None:
+    """The run id in start_detached's output."""
+    m = re.match(r"started rtlflow-run-(\S+)", output)
+    return m[1] if m else None
+
+
+# ---------------------------------------------------------------- replays
+
+def live(run_dir: Path) -> dict[str, Any]:
+    """Clock, speed and the streaming LLM call of a replay (rtlflow.replay writes it)."""
+    return replay.read_json(run_dir / "live.json")
+
+
+def control_replay(run_dir: Path, *, step: int = 0, toggle_pause: bool = False) -> dict[str, Any]:
+    """One speed up/down in replay.SPEEDS, or pause/continue."""
+    c = {"speed": replay.DEFAULT_SPEED, "paused": False, **replay.read_json(run_dir / "control.json")}
+    if step > 0:
+        c["speed"] = next((s for s in replay.SPEEDS if s > c["speed"]), replay.SPEEDS[-1])
+    elif step < 0:
+        c["speed"] = next((s for s in reversed(replay.SPEEDS) if s < c["speed"]), replay.SPEEDS[0])
+    if toggle_pause:
+        c["paused"] = not c["paused"]
+    replay.write_json(run_dir / "control.json", c)
+    return c
 
 
 def stop_run(st: dict[str, Any]) -> str:

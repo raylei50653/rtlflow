@@ -14,6 +14,7 @@ Textual TUI.
 | P1 | engine (state, events, detach) + Vivado OOC stage | working |
 | P2 | Textual TUI | working |
 | P2.5 | lint stage before simulation, lint-fix loop on the generator | working |
+| P2.6 | replay of finished runs, spec tab, step-by-step iterations | working |
 | P3 | own designs + PPA feedback loop | – |
 
 ## Setup
@@ -32,20 +33,38 @@ rtlflow            # or: rtlflow tui
 ┌ status: LLM ● model busy/idle tok t/s │ runs active │ vivado running/queued │ RAM │ GPU ┐
 │ Runs (status, passed)   │ Tasks: status, iters, lint fixes, LLM min, tokens, vivado, PPA, met │
 │                         ├──────────────────────────────────────────────────────────────────┤
-│ Summary of the run      │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Lint/Sim │ 5 Vivado │ 6 Events  │
-└ n new run · x stop run · e open RTL in $EDITOR · r reload · 1-6 tabs · q quit ─────────────┘
+│ Summary of the run      │ 0 Spec │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Lint/Sim │ 5 Vivado │ 6 Events │
+└ n new run · p replay · x stop run · e open RTL in $EDITOR · z zoom · r reload · 0-6 tabs · q quit ┘
 ```
 
+- **Spec**: the task as the generator gets it (prompt and context files, never the harness).
 - **Live**: the LLM call in progress (role, tokens, t/s, thinking then answer), streamed
   from `runs/<id>/llm/`; follows the end unless you scroll up.
-- **Iterations**: lint rounds (`<iter>.<round>`) interleaved with simulated iterations.
-- **RTL**: the passing candidate (or the latest one); **Lint/Sim**: the newest lint round,
-  then the evaluator report of the last failing iteration, i.e. what the reflector saw;
+- **Iterations**: lint rounds (`<iter>.<round>`) interleaved with simulated iterations. For
+  the selected row: the first failure, the reflector's cause and fix, and the diff against
+  the candidate before it. The last row follows the run; picking another one also makes RTL
+  and Lint/Sim show that step.
+- **RTL**: the passing candidate (or the latest one); **Lint/Sim**: the first failure of the
+  last failing iteration, the newest lint round, then the evaluator report (host paths masked);
   **Vivado**: utilization, timing, lint, latches and the critical path.
 - **New run** starts `rtlflow run … --detach`; **Stop run** stops its systemd unit (the
   engine stops ACE-RTL and the run's Vivado jobs, and keeps finished results).
+- `z` hides everything but the tabs, `b` the run list, `t` goes to the tasks. Below 152
+  columns the run list narrows and the task table drops diff/LLM/tok/DSP (works from 120×34).
 - The TUI only reads run files and starts/stops units, so it can be closed and reopened
   at any time; WNS marked `ᶜ` is a combinational top (virtual clock).
+
+## Replay
+
+```sh
+rtlflow replay <run> [--task <id>] [--speed 20] [--detach]     # or p in the TUI
+```
+
+Plays a finished run back from its files: the LLM text streams again, steps and artifacts
+appear when they did, Vivado finishes when it did. No model, simulator or Vivado runs. It is
+written to `runs/replay-<run>/` (overwritten by the next replay of that run) and the status
+line says `REPLAY`, the speed and the recording date. `+`/`-` change the speed (1-100×),
+space pauses, `x` stops. All times shown are the recorded ones; only idle gaps are cut.
 
 ## Run
 

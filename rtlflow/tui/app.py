@@ -3,8 +3,10 @@
     rtlflow tui        (or just `rtlflow`)
 
 Left: runs and the selected run's summary. Right: its tasks, and for the
-selected task: Live (the LLM call in progress), Iterations, RTL, Sim (the
-evaluator report the reflector saw), Vivado and Events.
+selected task: Spec (what the generator was given), Live (the LLM call in
+progress), Iterations (each candidate: why it failed, what changed), RTL,
+Lint/Sim, Vivado and Events. Picking a row in Iterations makes RTL and Lint/Sim
+show that step; on the last row they follow the run.
 
 The TUI only reads what engines write (runs/<id>/state.json, events.jsonl,
 llm/, ace/) and starts/stops engines as systemd user units, so it can be
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Group
+from rich.markdown import Markdown
 from rich.rule import Rule
 from rich.syntax import Syntax
 from rich.table import Table
@@ -34,9 +37,9 @@ from textual.widgets import (Button, DataTable, Footer, Header, Input, Label, Ri
                              TabbedContent, TabPane)
 
 from rtlflow import ace_artifacts as aa
-from rtlflow import config
+from rtlflow import config, replay
 from rtlflow import state as state_mod
-from rtlflow.tui import data
+from rtlflow.tui import data, story
 
 TASK_STATUS = {"passed": ("✔ pass", "green"), "failed": ("✘ fail", "red"), "running": ("⟳ run", "yellow"),
                "queued": ("· queued", "grey50"), "stopped": ("■ stop", "magenta")}
@@ -49,9 +52,48 @@ EVENT_STYLE = {"run_start": "bold", "run_end": "bold", "task_start": "yellow", "
                "vivado_end": "bold cyan", "lint": "magenta"}
 LINT_STYLE = {"CLEAN": "green", "WARN": "yellow", "BLOCK": "red", "UNAVAILABLE": "grey50"}
 
+COMPACT_BELOW = 152  # columns needed for the full task table next to the full run list
+# (header, key, shown in compact layout)
+TASK_COLUMNS = [("", "st", True), ("task", "task", True), ("diff", "diff", False), ("it", "it", True),
+                ("fix", "fix", True), ("LLM", "llm", False), ("tok", "tok", False), ("vivado", "viv", True),
+                ("LUT", "lut", True), ("FF", "ff", True), ("DSP", "dsp", False), ("WNS ns", "wns", True),
+                ("met", "met", True)]
+
 
 def short_task(tid: str) -> str:
     return tid.removeprefix("cvdp_copilot_")
+
+
+def verdict_style(verdict: str) -> str:
+    return {"PASS": "green", "FAIL": "red"}.get(verdict) or LINT_STYLE.get(verdict, "grey62")
+
+
+def failure_text(f: story.Failure) -> Text:
+    out = Text()
+    for i, line in enumerate(f.lines):
+        out.append(("✘ " if i == 0 else "  ") + (f"{f.where}  " if i == 0 and f.where else ""), "bold red")
+        out.append(line + "\n", "bold red" if i == 0 else "red")
+    if f.passed or f.failed:
+        out.append(f"{'  ' if f.lines else '✔ '}tests: {f.passed} passed, {f.failed} failed\n",
+                   "red" if f.failed else "bold green")
+    return out
+
+
+def diff_text(d: story.Diff) -> Text:
+    out = Text(no_wrap=True)
+    for line in d.lines:
+        style = ("green" if line.startswith("+") else "red" if line.startswith("-")
+                 else "cyan" if line.startswith("@@") else "grey62")
+        out.append(line + "\n", style)
+    return out
+
+
+def rtl_parts(files: dict[str, str]) -> list[Any]:
+    parts: list[Any] = []
+    for name, code in files.items():
+        parts += [Rule(name, style="grey50"), Syntax(code, "systemverilog", line_numbers=True, theme="ansi_dark",
+                                                     word_wrap=False)]
+    return parts
 
 
 def fmt_event(e: dict[str, Any]) -> Text:
@@ -105,7 +147,7 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
         self.index = index
 
     def compose(self) -> ComposeResult:
-        cids = [(f"{cid}  ({sum(c.values())}: " + ", ".join(f"{d} {n}" for d, n in sorted(c.items())) + ")", cid)
+        cids = [(f"{cid}  " + " · ".join(f"{n} {d}" for d, n in sorted(c.items())), cid)
                 for cid, c in sorted(self.index.items())]
         with Vertical(id="dialog"):
             yield Label("[b]New run[/b]  (runs detached as a systemd user unit)")
@@ -118,22 +160,22 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
                 yield Label("limit")
                 yield Input("5", id="limit", type="integer")
                 yield Label("ids")
-                yield Input(placeholder="optional, comma separated (overrides limit)", id="ids")
+                yield Input(placeholder="optional, a,b,c", id="ids")
                 yield Label("max iterations")
                 yield Input("10", id="max_iter", type="integer")
                 yield Label("attempts")
                 yield Input("1", id="attempts", type="integer")
                 yield Label("vivado")
-                yield Select([("impl (place & route)", "impl"), ("synth only", "synth"), ("off", "off")],
+                yield Select([("impl (P&R)", "impl"), ("synth only", "synth"), ("off", "off")],
                              value="impl", allow_blank=False, id="vivado")
                 yield Label("lint")
-                yield Select([("on (fix lint before sim)", "on"), ("off", "off")],
+                yield Select([("on", "on"), ("off", "off")],
                              value="on" if config.get("lint", "enabled", True) else "off", allow_blank=False,
                              id="lint")
                 yield Label("clock ns")
                 yield Input(str(config.get("vivado", "clock_ns", 4.0)), id="clock", type="number")
                 yield Label("name")
-                yield Input(placeholder="optional run id suffix", id="name")
+                yield Input(placeholder="optional suffix", id="name")
             with Horizontal(classes="buttons"):
                 yield Button("Start", variant="primary", id="start")
                 yield Button("Cancel", id="cancel")
@@ -164,6 +206,43 @@ class NewRunScreen(ModalScreen["list[str] | None"]):
         self.dismiss(argv)
 
 
+class ReplayScreen(ModalScreen["tuple[int, bool] | None"]):
+    """Speed and scope of a replay: (speed, only the selected task)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, run_id: str, task_id: str | None) -> None:
+        super().__init__()
+        self.run_id, self.task_id = run_id, task_id
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog", classes="small"):
+            yield Label(f"[b]Replay[/b]  {self.run_id}")
+            with Grid(id="form", classes="single"):
+                yield Label("speed")
+                yield Select([(f"{s}×", s) for s in replay.SPEEDS], value=replay.DEFAULT_SPEED, allow_blank=False,
+                             id="speed")
+                yield Label("tasks")
+                yield Select([("whole run", False)] + ([(f"only {short_task(self.task_id)}", True)]
+                                                       if self.task_id else []),
+                             value=False, allow_blank=False, id="scope")
+            yield Label("while it plays:  + / − speed · space pause", classes="hint")
+            with Horizontal(classes="buttons"):
+                yield Button("Play", variant="primary", id="play")
+                yield Button("Cancel", id="cancel")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#cancel")
+    def cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#play")
+    def play(self) -> None:
+        self.dismiss((self.query_one("#speed", Select).value, self.query_one("#scope", Select).value))
+
+
 # ---------------------------------------------------------------- app
 
 class RtlflowApp(App):
@@ -172,6 +251,8 @@ class RtlflowApp(App):
     CSS = """
     #status { height: 1; padding: 0 1; background: $panel; }
     #left { width: 46; }
+    .compact #left { width: 42; }
+    .no-left #left, .zoom #left, .zoom #tasks { display: none; }
     #runs { height: 1fr; border: round $primary-darken-2; }
     #summary { height: auto; border: round $primary-darken-2; padding: 0 1; }
     #right { width: 1fr; }
@@ -180,18 +261,34 @@ class RtlflowApp(App):
     #detail { height: 1fr; }
     #detail VerticalScroll { padding: 0 1; }
     #live-head { height: 1; padding: 0 1; background: $boost; }
-    ConfirmScreen, NewRunScreen { align: center middle; }
-    #dialog { width: 84; height: auto; border: thick $primary; background: $surface; padding: 1 2; }
-    #form { grid-size: 2; grid-columns: 16 1fr; grid-rows: 3; height: auto; margin: 1 0; }
-    #form Label { padding: 1 0 0 0; }
+    #runs, #iter-table { scrollbar-size-horizontal: 0; }
+    #iter-table { width: 46; height: 1fr; }
+    .compact #iter-table { width: 36; }
+    #iter-scroll { width: 1fr; border-left: solid $primary-darken-2; }
+    ConfirmScreen, NewRunScreen, ReplayScreen { align: center middle; }
+    #dialog { width: 110; max-width: 96%; height: auto; max-height: 96%; overflow-y: auto; border: thick $primary;
+              background: $surface; padding: 1 2; }
+    #dialog.small { width: 72; }
+    #form { grid-size: 4; grid-columns: 15 1fr 15 1fr; grid-rows: 3; height: auto; margin: 1 0; }
+    #form.single { grid-size: 2; grid-columns: 10 1fr; }
+    #form Label { padding: 1 0 0 1; }
+    .hint { color: $text-muted; }
     .buttons { height: auto; align: right middle; }
     .buttons Button { margin-left: 2; }
     """
     BINDINGS = [
         Binding("n", "new_run", "New run"),
+        Binding("p", "replay", "Replay"),
         Binding("x", "stop_run", "Stop run"),
         Binding("e", "edit", "Open RTL"),
+        Binding("z", "zoom", "Zoom"),
+        Binding("b", "toggle_left", "Runs", show=False),
+        Binding("t", "focus_tasks", "Tasks", show=False),
         Binding("r", "reload", "Reload"),
+        Binding("plus,equals_sign", "replay_speed(1)", "Faster", show=False),
+        Binding("minus", "replay_speed(-1)", "Slower", show=False),
+        Binding("space", "replay_pause", "Pause", show=False),
+        Binding("0", "tab('spec')", "Spec", show=False),
         Binding("1", "tab('live')", "Live", show=False),
         Binding("2", "tab('iters')", "Iters", show=False),
         Binding("3", "tab('rtl')", "RTL", show=False),
@@ -217,6 +314,11 @@ class RtlflowApp(App):
         self.task_rows: dict[str, tuple[Any, ...]] = {}
         self.dataset_idx: dict[str, Any] = {}
         self.live_call: str | None = None
+        self.replaying: dict[str, Any] = {}          # live.json of the selected replay
+        self.steps: list[story.Step] = []            # rows of the Iterations tab
+        self.step_pin: int | None = None             # a row the user picked; None follows the last one
+        self.compact = False
+        self.want_run: str | None = None             # started here: select it as soon as it exists
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -228,11 +330,15 @@ class RtlflowApp(App):
             with Vertical(id="right"):
                 yield DataTable(id="tasks", cursor_type="row", zebra_stripes=True)
                 with TabbedContent(id="detail", initial="live"):
+                    with TabPane("0 Spec", id="spec"):
+                        yield VerticalScroll(Static(id="spec-text"))
                     with TabPane("1 Live", id="live"):
                         yield Static(id="live-head")
                         yield VerticalScroll(Static(id="live-text"), id="live-scroll")
                     with TabPane("2 Iterations", id="iters"):
-                        yield DataTable(id="iter-table", cursor_type="row", zebra_stripes=True)
+                        with Horizontal():
+                            yield DataTable(id="iter-table", cursor_type="row", zebra_stripes=True)
+                            yield VerticalScroll(Static(id="iter-text"), id="iter-scroll")
                     with TabPane("3 RTL", id="rtl"):
                         yield VerticalScroll(Static(id="rtl-text"))
                     with TabPane("4 Lint/Sim", id="sim"):
@@ -252,19 +358,46 @@ class RtlflowApp(App):
         self.query_one("#summary", Static).border_title = "Summary"
         tasks = self.query_one("#tasks", DataTable)
         tasks.border_title = "Tasks"
-        for label, key in [("", "st"), ("task", "task"), ("diff", "diff"), ("it", "it"), ("fix", "fix"), ("LLM", "llm"),
-                           ("tok", "tok"), ("vivado", "viv"), ("LUT", "lut"), ("FF", "ff"), ("DSP", "dsp"),
-                           ("WNS ns", "wns"), ("met", "met")]:
-            tasks.add_column(label, key=key)
+        self.set_compact(self.size.width < COMPACT_BELOW, force=True)
         it = self.query_one("#iter-table", DataTable)
-        for label in ("attempt", "iter", "verdict", "stage", "at"):
+        for label in ("iter", "verdict", "at", "detail"):
             it.add_column(label, key=label)
         self.refresh_runs()
         self.set_interval(1.0, self.tick)
         self.set_interval(5.0, self.slow_tick)
-        self.set_interval(0.7, self.live_tick)
+        self.set_interval(0.3, self.live_tick)
         self.slow_tick()
         self.load_dataset_index()
+
+    # ------------------------------------------------------------ layout
+    def on_resize(self) -> None:
+        self.set_compact(self.size.width < COMPACT_BELOW)
+
+    def set_compact(self, compact: bool, force: bool = False) -> None:
+        """Below COMPACT_BELOW columns: narrower run list, and only the task columns that tell the story."""
+        if compact == self.compact and not force:
+            return
+        self.compact = compact
+        self.screen_stack[0].set_class(compact, "compact")
+        tasks = self.query_one("#tasks", DataTable)
+        tasks.clear(columns=True)
+        for label, key, always in TASK_COLUMNS:
+            if always or not compact:
+                tasks.add_column(label, key=key)
+        self.task_rows = {}
+        if self.st:
+            self.render_tasks()
+            self.refresh_runs()
+
+    def action_zoom(self) -> None:
+        self.screen.toggle_class("zoom")
+
+    def action_toggle_left(self) -> None:
+        self.screen.toggle_class("no-left")
+
+    def action_focus_tasks(self) -> None:
+        self.screen.remove_class("zoom")
+        self.query_one("#tasks", DataTable).focus()
 
     # ------------------------------------------------------------ background probes
     @work(thread=True, exclusive=True, group="poll")
@@ -290,14 +423,38 @@ class RtlflowApp(App):
     # ------------------------------------------------------------ timers
     def tick(self) -> None:
         self.probe()
+        if self.want_run and state_mod.load(config.RUNS / self.want_run):
+            run_id, self.want_run = self.want_run, None
+            self.select_run(run_id)
+            self.refresh_runs()
+            table = self.query_one("#runs", DataTable)  # already listed if it replaces an earlier replay
+            table.move_cursor(row=table.get_row_index(run_id), animate=False)
         self.reload_state()
         self.read_new_events()
+        if self.st and self.is_active():  # clocks that run between state changes
+            self.render_summary()
+            if self.query_one("#detail", TabbedContent).active == "viv" and self.task_id in self.st["tasks"]:
+                self.render_vivado(self.st["tasks"][self.task_id])
 
     def slow_tick(self) -> None:
         self.probe_host()
         self.refresh_runs()
 
+    def is_active(self) -> bool:
+        return self.st is not None and data.effective_status(self.st) in data.ACTIVE
+
+    def is_replay(self) -> bool:
+        return bool(self.st and self.st.get("replay"))
+
+    def now(self) -> float:
+        """The clock of the selected run: recorded time while a replay plays."""
+        return self.replaying.get("now") or time.time() if self.is_replay() else time.time()
+
     def live_tick(self) -> None:
+        if self.is_replay() and self.run_dir:
+            if live := data.live(self.run_dir):
+                self.replaying = live
+                self.render_status()
         if self.query_one("#detail", TabbedContent).active == "live":
             self.render_live()
 
@@ -311,10 +468,10 @@ class RtlflowApp(App):
             table.clear()
             for r in runs:
                 table.add_row(*self._run_cells(r), key=r.run_id)
+            if self.run_id not in keys and runs:
+                self.select_run(runs[0].run_id)
             if self.run_id in keys:
                 table.move_cursor(row=keys.index(self.run_id), animate=False)
-            elif runs:
-                self.select_run(runs[0].run_id)
         else:
             for r in runs:
                 for col, val in zip(("run", "status", "pass"), self._run_cells(r)):
@@ -331,15 +488,25 @@ class RtlflowApp(App):
         for col, val in zip(("run", "status", "pass"), self._run_cells(info)):
             table.update_cell(self.run_id, col, val, update_width=True)
 
-    @staticmethod
-    def _run_cells(r: data.RunInfo) -> tuple[Any, ...]:
-        label = r.run_id[4:13].replace("-", " ") + "  " + r.run_id[16:]  # MMDD HHMM  cid-name
+    def _run_cells(self, r: data.RunInfo) -> tuple[Any, ...]:
+        recorded = r.run_id.removeprefix(replay.PREFIX)
+        when = "⟲" if replay.is_replay(r.run_id) else recorded[4:13].replace("-", " ")  # MMDD HHMM
+        if self.compact:
+            when = when[:4]
+        label = f"{when}  {recorded[16:]}"  # cid-name
         return (label, Text(r.status, style=RUN_STATUS.get(r.status, "")), f"{r.passed}/{r.total}")
 
     @on(DataTable.RowHighlighted, "#runs")
     def run_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value != self.run_id:
-            self.select_run(str(event.row_key.value))
+        # Rebuilding the table queues a highlight for row 0 first: go by where the cursor is now.
+        run_id = self._cursor_key(event.data_table)
+        if run_id and run_id != self.run_id:
+            self.select_run(run_id)
+
+    @staticmethod
+    def _cursor_key(table: DataTable) -> str | None:
+        rows = table.ordered_rows
+        return str(rows[table.cursor_row].key.value) if table.cursor_row < len(rows) else None
 
     def select_run(self, run_id: str) -> None:
         self.run_id = run_id
@@ -347,6 +514,8 @@ class RtlflowApp(App):
         self.st, self.st_mtime = None, 0.0
         self.task_id, self.detail_key, self.task_rows = None, None, {}
         self.events_offset, self.last_llm = 0, None
+        self.replaying, self.live_call = {}, None
+        self.step_pin = None
         self.query_one("#tasks", DataTable).clear()
         self.query_one("#event-log", RichLog).clear()
         self.reload_state()
@@ -366,7 +535,12 @@ class RtlflowApp(App):
         st = state_mod.load(self.run_dir)
         if st is None:
             return
+        if self.st and self.st.get("pid") != st.get("pid"):  # same id, new engine: a replay started over
+            self.select_run(self.st["run_id"])
+            return
         self.st, self.st_mtime = st, mtime
+        if self.is_replay():
+            self.replaying = data.live(self.run_dir) or self.replaying
         self.sync_run_row()
         self.render_tasks()
         self.render_summary()
@@ -376,28 +550,32 @@ class RtlflowApp(App):
         assert self.st is not None
         table = self.query_one("#tasks", DataTable)
         tasks = self.st["tasks"]
+        cols = [str(c.value) for c in table.columns]
         if list(tasks) != [str(k.value) for k in table.rows]:
             table.clear()
             self.task_rows = {}
             for tid in tasks:
-                row = self._task_cells(tid, tasks[tid])
+                row = self._task_cells(tid, tasks[tid], cols)
                 table.add_row(*row, key=tid)
                 self.task_rows[tid] = row
             if tasks:
-                pick = self.st.get("current") or next(iter(tasks))
+                pick = self.task_id if self.task_id in tasks else self.st.get("current") or next(iter(tasks))
                 table.move_cursor(row=list(tasks).index(pick), animate=False)
                 self.task_id = pick
+                self.name_task()
             return
-        cols = [c.value for c in table.columns]
         for tid, t in tasks.items():
-            row = self._task_cells(tid, t)
+            row = self._task_cells(tid, t, cols)
             old = self.task_rows.get(tid)
             for i, (col, val) in enumerate(zip(cols, row)):
                 if old is None or str(old[i]) != str(val):
                     table.update_cell(tid, col, val, update_width=True)
             self.task_rows[tid] = row
 
-    def _task_cells(self, tid: str, t: dict[str, Any]) -> tuple[Any, ...]:
+    def name_task(self) -> None:
+        self.sub_title = short_task(self.task_id) if self.task_id else self.SUB_TITLE
+
+    def _task_cells(self, tid: str, t: dict[str, Any], cols: list[str]) -> tuple[Any, ...]:
         label, style = TASK_STATUS.get(t["status"], (t["status"], ""))
         if t["status"] == "running" and self.st and data.effective_status(self.st) == "dead":
             label, style = "✘ dead", "red"
@@ -415,13 +593,14 @@ class RtlflowApp(App):
         llm = t.get("llm") or {}
         wns = timing.get("wns")
         num = lambda x: "–" if x is None else f"{x:.0f}"  # noqa: E731
-        return (
+        cells = (
             Text(label, style=style), short_task(tid), t.get("difficulty") or "", str(n_iter or "–"), fix,
             f"{(llm.get('seconds') or 0) / 60:.1f}m", f"{(llm.get('completion_tokens') or 0) / 1000:.1f}k", viv,
             num(util.get("lut")), num(util.get("ff")), num(util.get("dsp")),
             "–" if wns is None else f"{wns:+.3f}" + ("ᶜ" if v.get("combinational") else ""),
             {True: Text("✔", "green"), False: Text("✘", "red")}.get(v.get("met"), "–"),
         )
+        return tuple(cell for cell, (_, key, _) in zip(cells, TASK_COLUMNS) if key in cols)
 
     def render_summary(self) -> None:
         assert self.st is not None
@@ -432,16 +611,19 @@ class RtlflowApp(App):
         llm_s = sum((t.get("llm") or {}).get("seconds") or 0 for t in tasks)
         tok = sum((t.get("llm") or {}).get("completion_tokens") or 0 for t in tasks)
         status = data.effective_status(self.st)
-        end = self.st.get("ended") or time.time()
+        end = self.st.get("ended") or self.now()
         wall = end - (self.st.get("started") or end)
+        if self.is_replay():  # of what is replayed, which may be one task of the run
+            wall = self.replaying.get("position") or 0
         g = Table.grid(padding=(0, 1))
         g.add_column(style="grey62")
         g.add_column()
         g.add_row("status", Text(status, style=RUN_STATUS.get(status, "")))
         done = cnt["passed"] + cnt["failed"]
         g.add_row("passed", f"{cnt['passed']}/{n}" + (f"  ({cnt['passed'] / done:.0%} of finished)" if done else ""))
-        g.add_row("tasks", f"{cnt['failed']} failed · {cnt['running']} running · {cnt['queued']} queued"
-                  + (f" · {cnt['stopped']} stopped" if cnt["stopped"] else ""))
+        rest = [f"{cnt[s]} {s}" for s in ("failed", "running", "queued", "stopped") if cnt[s]]
+        if rest:
+            g.add_row("tasks", " · ".join(rest))
         g.add_row("vivado", f"{len(viv_done)} done · {sum(bool(v.get('met')) for v in viv_done)} met")
         g.add_row("LLM", f"{llm_s / 60:.1f} min · {tok / 1000:.1f}k out tok")
         g.add_row("wall", f"{wall / 60:.1f} min")
@@ -451,9 +633,22 @@ class RtlflowApp(App):
 
     @on(DataTable.RowHighlighted, "#tasks")
     def task_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value != self.task_id:
-            self.task_id = str(event.row_key.value)
+        tid = self._cursor_key(event.data_table)  # not event.row_key, see run_highlighted
+        if tid and tid != self.task_id and self.st and tid in self.st["tasks"]:
+            self.task_id, self.step_pin = tid, None
+            self.name_task()
             self.render_detail(force=True)
+
+    @on(DataTable.RowHighlighted, "#iter-table")
+    def step_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        row = event.data_table.cursor_row
+        if event.data_table.row_count != len(self.steps) or not self.steps:
+            return
+        pin = None if row >= len(self.steps) - 1 else row
+        if pin != self.step_pin:
+            self.step_pin = pin
+            self.render_step()
+            self.render_pane()
 
     @on(TabbedContent.TabActivated)
     def tab_changed(self) -> None:
@@ -470,71 +665,128 @@ class RtlflowApp(App):
             return
         self.detail_key = key
         self.render_iterations(t)
+        self.render_pane()
+
+    def render_pane(self) -> None:
+        assert self.st and self.task_id
         pane = self.query_one("#detail", TabbedContent).active
-        if pane == "rtl":
+        if pane == "spec":
+            self.render_spec()
+        elif pane == "rtl":
             self.render_rtl()
         elif pane == "sim":
             self.render_sim()
         elif pane == "viv":
-            self.render_vivado(t)
+            self.render_vivado(self.st["tasks"][self.task_id])
+
+    def render_spec(self) -> None:
+        assert self.run_dir and self.task_id
+        out = self.query_one("#spec-text", Static)
+        found = story.spec(self.run_dir, self.task_id)
+        if found is None:
+            out.update(Text("specification not found in the run's dataset", style="grey50"))
+            return
+        prompt, files = found
+        out.update(Group(Markdown(prompt, code_theme="ansi_dark"), *rtl_parts(files)))
 
     def render_iterations(self, t: dict[str, Any]) -> None:
+        assert self.st and self.task_id
         table = self.query_one("#iter-table", DataTable)
-        table.clear()
+        self.steps = story.steps(self.st, self.task_id)
         t0 = t.get("started") or 0
-        at = lambda ts: f"+{(ts - t0) / 60:.1f}m" if t0 else ""  # noqa: E731
-        rows = [(it["ts"], 1, it) for it in t.get("iterations", [])] + [(lt["ts"], 0, lt) for lt in t.get("lint") or []]
-        for _, is_sim, it in sorted(rows, key=lambda r: (r[0], r[1])):
-            if is_sim:
-                table.add_row(str(it["attempt"]), str(it["iteration"]),
-                              Text(it["verdict"], style="green" if it["verdict"] == "PASS" else "red"),
-                              it["stage"], at(it["ts"]))
-            else:
-                counts = f"{it['blocking']}/{it['advisory']} " if it.get("blocking") is not None else ""
-                table.add_row(str(it["attempt"]), f"{it['iteration']}.{it['round']}",
-                              Text(f"lint {it['status']}", style=LINT_STYLE.get(it["status"], "grey62")),
-                              Text(counts + (it.get("detail") or ""), style="grey62"), at(it["ts"]))
+        table.clear()
+        for s in self.steps:
+            table.add_row(s.label, Text(s.verdict if s.is_sim else f"lint {s.verdict}", style=verdict_style(s.verdict)),
+                          f"+{(s.ts - t0) / 60:.1f}m" if t0 else "", Text(s.detail, style="grey62"))
+        if self.steps:
+            row = len(self.steps) - 1 if self.step_pin is None else min(self.step_pin, len(self.steps) - 1)
+            table.move_cursor(row=row, animate=False)
+        self.render_step()
+
+    def render_step(self) -> None:
+        """Why the selected step failed, what the reflector made of it, and what changed in it."""
+        out = self.query_one("#iter-text", Static)
+        if not self.steps:
+            out.update(Text("no candidate yet", style="grey50"))
+            return
+        i = len(self.steps) - 1 if self.step_pin is None else min(self.step_pin, len(self.steps) - 1)
+        s = self.steps[i]
+        parts: list[Any] = []
+        if s.is_sim:
+            parts.append(failure_text(self._failure(s)))
+            error, guidance = story.reflection(s)
+            if s.verdict == "FAIL" and error:
+                parts += [Rule("reflector: the cause", style="yellow"), Markdown(error, code_theme="ansi_dark"), Text()]
+            if s.verdict == "FAIL" and guidance:
+                parts += [Rule("reflector: the fix", style="yellow"), Markdown(guidance, code_theme="ansi_dark"), Text()]
+        else:
+            parts += self._lint_parts(s.lint_dir)
+        before = story.previous(self.steps, i)
+        if before is None:
+            parts += [Rule("first candidate", style="grey50"), *rtl_parts(s.candidate())]
+        else:
+            d = story.diff(before.candidate(), s.candidate())
+            parts += [Rule(f"changed since {before.label}:  +{d.added} −{d.removed}", style="cyan"),
+                      diff_text(d) if d.lines else Text("no change", style="grey50")]
+        out.update(Group(*parts))
+        self.query_one("#iter-scroll", VerticalScroll).scroll_home(animate=False)
+
+    @staticmethod
+    def _failure(s: story.Step) -> story.Failure:
+        f = s.iter_dir / "evaluator_error_report.txt" if s.iter_dir else None
+        return story.failure(f.read_text(errors="replace")) if f and f.exists() else story.Failure()
 
     def render_rtl(self) -> None:
         assert self.st and self.task_id
-        it = data.best_iteration(self.st, self.task_id)
         out = self.query_one("#rtl-text", Static)
+        if self.step_pin is not None and self.step_pin < len(self.steps):
+            s = self.steps[self.step_pin]
+            out.update(Group(Text.assemble((f"iteration {s.label}  ", "bold"),
+                                           (s.verdict if s.is_sim else f"lint {s.verdict}", verdict_style(s.verdict)),
+                                           ("   (picked in Iterations)", "grey50")), *rtl_parts(s.candidate())))
+            return
+        it = data.best_iteration(self.st, self.task_id)
         if it is None:
             out.update(Text("no candidate yet", style="grey50"))
             return
-        files = data.candidate_files(it)
         passing = self.st["tasks"][self.task_id]["status"] == "passed"
-        parts: list[Any] = [Text(f"{it.parent.name} {it.name}" + ("  (passing)" if passing else "  (latest)"),
-                                 style="bold green" if passing else "bold yellow")]
-        for name, code in files.items():
-            parts += [Rule(name, style="grey50"), Syntax(code, "systemverilog", line_numbers=True,
-                                                         theme="ansi_dark", word_wrap=False)]
-        out.update(Group(*parts))
+        out.update(Group(Text(f"{it.parent.name} {it.name}" + ("  (passing)" if passing else "  (latest)"),
+                              style="bold green" if passing else "bold yellow"), *rtl_parts(data.candidate_files(it))))
+
+    def _lint_parts(self, lint_dir: Path | None) -> list[Any]:
+        lt = replay.read_json(lint_dir / "lint.json") if lint_dir else {}
+        if not lt or lint_dir is None:
+            return []
+        iter_dir = lint_dir.parents[1]
+        parts: list[Any] = [Text.assemble((f"lint: {iter_dir.name} {lint_dir.name}  ", "bold"),
+                                          (lt["status"].upper(), LINT_STYLE.get(lt["status"].upper(), "")),
+                                          (f"  {lt['n_blocking']} blocking · {lt['n_advisory']} advisory", "grey62"))]
+        for d in sorted(lt.get("diags", []), key=lambda d: not d.get("blocking"))[:30]:
+            loc = f"{d['file']}:{d['line']}" if d.get("file") and d.get("line") else (d.get("file") or "-")
+            parts.append(Text.assemble(("✘ " if d.get("blocking") else "· ", "red" if d.get("blocking") else "grey50"),
+                                       (f"{d['tool']} ", "grey62"), (f"{d.get('code') or d['severity']} ", "bold"),
+                                       f"{loc}: {d['message']}"))
+        return parts
 
     def render_sim(self) -> None:
         assert self.st and self.task_id
-        it, text = data.latest_report(self.st, self.task_id)
-        lint_dir, lt = data.latest_lint(self.st, self.task_id)
         out = self.query_one("#sim-text", Static)
+        if self.step_pin is not None and self.step_pin < len(self.steps):
+            s = self.steps[self.step_pin]
+            lint_dir, it = s.lint_dir, s.iter_dir if s.is_sim else None
+            f = it / "evaluator_error_report.txt" if it else None
+            text = f.read_text(errors="replace") if f and f.exists() else ""
+        else:
+            lint_dir, _ = data.latest_lint(self.st, self.task_id)
+            it, text = data.latest_report(self.st, self.task_id)
         parts: list[Any] = []
-        if lt and lint_dir is not None:
-            iter_dir = lint_dir.parents[1]
-            parts += [Text.assemble((f"lint: {iter_dir.parent.name} {iter_dir.name} {lint_dir.name}  ", "bold"),
-                                    (lt["status"].upper(), LINT_STYLE.get(lt["status"].upper(), "")),
-                                    (f"  {lt['n_blocking']} blocking · {lt['n_advisory']} advisory", "grey62"))]
-            for d in lt.get("diags", [])[:30]:
-                loc = f"{d['file']}:{d['line']}" if d.get("file") and d.get("line") else (d.get("file") or "-")
-                parts.append(Text.assemble(("✘ " if d.get("blocking") else "· ", "red" if d.get("blocking") else "grey50"),
-                                           (f"{d['tool']} ", "grey62"), (f"{d.get('code') or d['severity']} ", "bold"),
-                                           f"{loc}: {d['message']}"))
-            parts.append(Rule(style="grey50"))
         if text and it is not None:
-            parts += [Text(f"evaluator report: {it.parent.name} {it.name}", style="bold"), Rule(style="grey50"),
-                      Text(text)]
-        if not parts:
-            out.update(Text("no lint or evaluator report yet", style="grey50"))
-            return
-        out.update(Group(*parts))
+            parts += [Text(f"simulation: {it.parent.name} {it.name}", style="bold"), failure_text(story.failure(text))]
+        if lint := self._lint_parts(lint_dir):
+            parts += [*lint, Text()]
+        if text:
+            parts += [Rule("evaluator report", style="grey50"), Text(story.readable_report(text))]
+        out.update(Group(*parts) if parts else Text("no lint or evaluator report yet", style="grey50"))
 
     def render_vivado(self, t: dict[str, Any]) -> None:
         v = t.get("vivado") or {}
@@ -543,7 +795,7 @@ class RtlflowApp(App):
             out.update(Text(f"vivado: {v.get('status', 'pending')}", style="grey50"))
             return
         if v.get("status") == "running":
-            el = time.time() - (v.get("started") or time.time())
+            el = self.now() - (v.get("started") or self.now())
             out.update(Text(f"vivado running {v.get('top')}  {el / 60:.1f} min", style="cyan"))
             return
         g = Table.grid(padding=(0, 2))
@@ -575,14 +827,18 @@ class RtlflowApp(App):
         if not self.st or not self.run_dir:
             head_w.update(Text("no run selected", style="grey50"))
             return
-        active = self.poll.get("active") or []
+        active = (self.replaying if self.is_replay() else self.poll).get("active") or []
         llama = self.poll.get("llama") or {}
         if active:
             call = active[0]
             cid, role = call["id"], call["role"]
-            head = Text.assemble((f"{role} ", "bold yellow"), (f"{cid}  ", "grey50"), f"{call.get('elapsed', 0):.0f} s",
-                                 f"  · {llama.get('decoded') or 0} tok" if llama.get("busy") else "  · prefill",
-                                 f"  · {llama['tps']:.1f} t/s" if llama.get("tps") else "",
+            if self.is_replay():
+                decoded, tps = None if call.get("prefill") else call.get("decoded"), call.get("tps")
+            else:
+                decoded, tps = (llama.get("decoded") or 0) if llama.get("busy") else None, llama.get("tps")
+            head = Text.assemble((f"{role} ", "bold yellow"), ("" if self.compact else f"{cid}  ", "grey50"), f"{call.get('elapsed', 0):.0f} s",
+                                 f"  · {decoded} tok" if decoded is not None else "  · prefill",
+                                 f"  · {tps:.1f} t/s" if tps and decoded is not None else "",
                                  ("  thinking" if call.get("thinking") else "", "grey50"))
         elif self.last_llm:
             cid, role = self.last_llm["id"], self.last_llm["role"]
@@ -593,12 +849,12 @@ class RtlflowApp(App):
             head_w.update(Text("no LLM call yet", style="grey50"))
             out.update("")
             return
-        if self.st.get("current"):
+        if self.st.get("current") and not self.compact:
             head.append(f"   task {short_task(self.st['current'])}", style="cyan")
         head_w.update(head)
         stem = self.run_dir / "llm" / cid
-        reasoning = data.tail(Path(f"{stem}.reasoning.txt"), 2500)
-        content = data.tail(Path(f"{stem}.content.txt"), 5000)
+        reasoning = story.mask_paths(data.tail(Path(f"{stem}.reasoning.txt"), 2500))
+        content = story.mask_paths(data.tail(Path(f"{stem}.content.txt"), 5000))
         parts: list[Any] = []
         if reasoning:
             parts += [Rule("thinking", style="grey35"), Text(reasoning, style="grey50 italic")]
@@ -623,7 +879,28 @@ class RtlflowApp(App):
                 self.last_llm = e
             log.write(fmt_event(e))
 
+    def render_replay_status(self) -> None:
+        assert self.st
+        info, live = self.st["replay"], self.replaying
+        viv = [(t.get("vivado") or {}).get("status") for t in self.st["tasks"].values()]
+        if not self.is_active():
+            mode = " ended "
+        elif live.get("paused"):
+            mode = " paused "
+        else:
+            mode = f" {live.get('speed', info['speed']):g}× "
+        pos, length = live.get("position") or 0, live.get("length") or 0
+        recorded = time.strftime("%Y-%m-%d %H:%M", time.localtime(info.get("recorded") or 0))
+        self.query_one("#status", Static).update(Text.assemble(
+            (f" REPLAY{mode}", "bold black on yellow"), f"  {pos / 60:.1f}/{length / 60:.1f} min",
+            (f"  │ recorded {recorded}", "grey62"), ("  │ ", ""), (data.model_name(info.get("model") or ""), "bold"),
+            (f"  │ vivado {viv.count('running')} running {viv.count('queued')} queued",
+             "cyan" if "running" in viv else "")))
+
     def render_status(self) -> None:
+        if self.is_replay():
+            self.render_replay_status()
+            return
         llama = self.poll.get("llama") or {}
         parts: list[Any] = []
         if llama.get("ok"):
@@ -652,6 +929,9 @@ class RtlflowApp(App):
     # ------------------------------------------------------------ actions
     def action_tab(self, pane: str) -> None:
         self.query_one("#detail", TabbedContent).active = pane
+        # Arrow keys then pick an iteration / scroll the text.
+        target = {"iters": "#iter-table", "events": "#event-log"}.get(pane, f"#{pane} VerticalScroll")
+        self.call_after_refresh(self.query_one(target).focus)
 
     def action_reload(self) -> None:
         self.refresh_runs()
@@ -666,14 +946,40 @@ class RtlflowApp(App):
     def _new_run_chosen(self, argv: list[str] | None) -> None:
         if argv:
             self.notify("starting: rtlflow run " + " ".join(argv))
-            self._start_run(argv)
+            self._start(["run", *argv])
 
     @work(thread=True)
-    def _start_run(self, argv: list[str]) -> None:
-        ok, out = data.start_run(argv)
+    def _start(self, argv: list[str]) -> None:
+        ok, out = data.start_detached(argv)
         self.call_from_thread(self.notify, out.splitlines()[0] if out else ("started" if ok else "failed"),
                               severity="information" if ok else "error")
-        self.call_from_thread(self.refresh_runs)
+        self.call_from_thread(setattr, self, "want_run", data.started_run(out) if ok else None)
+
+    def action_replay(self) -> None:
+        if not self.st:
+            return
+        source = (self.st.get("replay") or {}).get("source") or self.st["run_id"]
+        if self.is_active():
+            self.notify("already playing" if self.is_replay() else f"{source} is still running", severity="warning")
+            return
+        self.push_screen(ReplayScreen(source, self.task_id), lambda c: self._replay_chosen(source, c))
+
+    def _replay_chosen(self, source: str, choice: tuple[int, bool] | None) -> None:
+        if choice:
+            speed, only_task = choice
+            self._start(["replay", source, "--speed", str(speed),
+                         *(["--task", self.task_id] if only_task and self.task_id else [])])
+
+    def action_replay_speed(self, step: int) -> None:
+        self._control_replay(step=step)
+
+    def action_replay_pause(self) -> None:
+        self._control_replay(toggle_pause=True)
+
+    def _control_replay(self, **change: Any) -> None:
+        if self.is_replay() and self.is_active() and self.run_dir:
+            self.replaying.update(data.control_replay(self.run_dir, **change))
+            self.render_status()
 
     def action_stop_run(self) -> None:
         if not self.st:
@@ -682,15 +988,20 @@ class RtlflowApp(App):
             self.notify(f"{self.st['run_id']} is not running")
             return
         st = self.st
-        self.push_screen(ConfirmScreen(f"Stop run {st['run_id']}?\nACE-RTL and its Vivado jobs are stopped; "
-                                       "finished results are kept."),
+        what = ("The recorded run is not affected." if self.is_replay() else
+                "ACE-RTL and its Vivado jobs are stopped; finished results are kept.")
+        self.push_screen(ConfirmScreen(f"Stop {st['run_id']}?\n{what}"),
                          lambda yes: self.notify(data.stop_run(st)) if yes else None)
 
     def action_edit(self) -> None:
         if not (self.st and self.task_id):
             return
-        it = data.best_iteration(self.st, self.task_id)
-        files = sorted((it / "candidate").rglob("*.*v")) if it else []
+        pinned = self.steps[self.step_pin] if self.step_pin is not None and self.step_pin < len(self.steps) else None
+        it = pinned.iter_dir if pinned else data.best_iteration(self.st, self.task_id)
+        root = it / "candidate" if it else None
+        if pinned and pinned.lint_dir and not pinned.is_sim and (pinned.lint_dir / "candidate").exists():
+            root = pinned.lint_dir / "candidate"
+        files = sorted(root.rglob("*.*v")) if root else []
         if not files:
             self.notify("no candidate RTL for this task", severity="warning")
             return

@@ -10,7 +10,7 @@ def test_tui_mounts_and_switches_tabs():
         app = RtlflowApp()
         async with app.run_test(size=(160, 45)) as pilot:
             await pilot.pause(1.5)
-            for key in "123456":
+            for key in "0123456":
                 await pilot.press(key)
                 await pilot.pause(0.2)
             await pilot.press("n")

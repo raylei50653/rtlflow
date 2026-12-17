@@ -363,14 +363,14 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def detach(argv: list[str], run_id: str) -> int:
+def detach_unit(run_id: str, inner: list[str]) -> int:
+    """Start `rtlflow <inner>` as the systemd user unit of run_id."""
     unit = f"rtlflow-run-{run_id}"
-    inner = [a for a in argv if a != "--detach"] + ["--run-id", run_id]
     subprocess.run(
         ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
          f"--working-directory={config.ROOT}", f"--setenv=PATH={os.environ.get('PATH', '')}",
          "--property=KillMode=mixed", "--property=TimeoutStopSec=90",
-         str(config.VENV_BIN / "python"), "-m", "rtlflow", "run", *inner],
+         str(config.VENV_BIN / "python"), "-m", "rtlflow", *inner],
         check=True,
     )
     print(f"started {unit}\n  state:  {config.RUNS / run_id / 'state.json'}\n"
@@ -383,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     run_id = args.run_id or (time.strftime("%Y%m%d-%H%M%S") + f"-{args.cid}" + (f"-{args.name}" if args.name else ""))
     if args.detach:
-        return detach(argv, run_id)
+        return detach_unit(run_id, ["run", *(a for a in argv if a != "--detach"), "--run-id", run_id])
 
     rows = select_rows(args)
     if not rows:
