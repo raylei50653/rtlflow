@@ -122,7 +122,7 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
                 say = ("依照 lint 訊息修正" if blocked else f"依照分析重寫第 {failed + 1} 版" if failed
                        else f"{model} 在本機寫出 RTL")
                 marks.append((x - min(dec, 10), x, 0.8, ch, say, tok))
-                waits.append((begin, x, ch, "讀入分析結果" if failed else "讀入規格", ""))
+                waits.append((begin, x, ch, "讀入 lint 訊息" if blocked else "讀入分析結果" if failed else "讀入規格", ""))
                 judged = blocked = False
             else:
                 waits.append((begin, x, 4 if judged else 3, "模型讀錯誤訊息、推理訊號時序" if judged

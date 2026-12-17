@@ -78,7 +78,8 @@ rtlflow tui --follow              # or f: tabs change by themselves as the run g
 Film one take from before `n` (New run) until Vivado's results are on screen; any recorder will do. `--zero` is the
 second of the recording at which the run started (the window's title bar has a clock; `run_start` in `events.jsonl` has
 the time). `cut.json` is meant to be corrected by hand. `video/capture.py <run> --task <id> -o RAW.mp4` films a replay
-without a screen and needs no `--zero`. Needs ffmpeg, rsvg-convert, chromium and Noto Sans CJK TC.
+without a screen and needs no `--zero`. `video/capture.py --live <cid> --task <id> -o RAW.mp4`
+does the same with a real run, which it starts from the New run dialog (llama-server stays up afterwards). Needs ffmpeg, rsvg-convert, chromium and Noto Sans CJK TC.
 
 ## Run
 

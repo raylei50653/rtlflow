@@ -508,9 +508,9 @@ class RtlflowApp(App):
             elif self.last_role != "generator":  # between two reflector calls nothing is being simulated
                 role = self.last_role
         called = bool(role or self.last_role or (t.get("llm") or {}).get("calls"))
-        if self.run_args is None:
+        if not self.run_args:  # written once the model is loaded
             self.run_args = replay.read_json(self.run_dir / "run.json").get("args") or {}
-        out.update(look.pipeline(t, role, called, lint=bool(t.get("lint")) or self.run_args.get("lint") == "on",
+        out.update(look.pipeline(t, role, called, lint=bool(t.get("lint")) or not self.run_args or self.run_args.get("lint") == "on",
                                  vivado=self.run_args.get("vivado") != "off", width=self.size.width - 2))
 
     def action_follow(self) -> None:
@@ -542,11 +542,11 @@ class RtlflowApp(App):
         if old.get("task") != new["task"] or old["status"] == "queued" != t["status"]:
             scenes = [("spec", 6.5)] if t["status"] == "running" and not its else []
         elif new["its"] > old["its"]:
-            scenes = [("iters", 9)] if its[-1]["verdict"] == "FAIL" else [("iters", 10), ("rtl", 9)]
+            scenes = [("verdict", 9)] if its[-1]["verdict"] == "FAIL" else [("iters", 10), ("rtl", 9)]
         elif new["why"] > old["why"] and its[-1]["verdict"] == "FAIL":
             scenes = [("why", 16)]
         elif new["lints"] > old["lints"] and lints[-1]["status"] == "BLOCK":
-            scenes = [("iters", 8)]
+            scenes = [("verdict", 8)]
         elif new["viv"] != old["viv"] and viv == "done" and not waiting:
             scenes = [("viv", 10)]
         if scenes:
@@ -558,7 +558,7 @@ class RtlflowApp(App):
             if self.is_replay() and (self.replaying.get("speed") or 1) >= 5:
                 seconds /= 2
             self.scene_until = now + seconds
-            self.show_tab("iters" if pane == "why" else pane)
+            self.show_tab("iters" if pane in ("why", "verdict") else pane)
             self.pan(pane, seconds)
         elif t["status"] != "running" or self.is_writing():  # stay while the model is only reading its prompt
             self.show_tab("live" if t["status"] == "running" else "spec" if t["status"] == "queued" else "viv" if viv not in (None, "pending", "skipped")
@@ -577,9 +577,9 @@ class RtlflowApp(App):
 
     def pan(self, pane: str, seconds: float) -> None:
         """Scroll slowly through a pane that is longer than the screen while it is shown; "why": to the fix."""
-        scroll = self.query_one("#iter-scroll" if pane in ("iters", "why") else f"#{pane} VerticalScroll", VerticalScroll)
+        scroll = self.query_one("#iter-scroll" if pane in ("iters", "why", "verdict") else f"#{pane} VerticalScroll", VerticalScroll)
         scroll.scroll_home(animate=False)
-        if pane == "viv":  # the numbers are at the top
+        if pane in ("viv", "verdict"):  # what matters is at the top
             return
 
         def start() -> None:

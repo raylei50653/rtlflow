@@ -1,6 +1,7 @@
 """Film the TUI without a screen: play a recorded run at 1x in follow mode and write a video of it.
 
     .venv/bin/python video/capture.py RUN --task GFCM_0001 -o raw.mp4 [--speed 1] [--size 120x34]
+    .venv/bin/python video/capture.py --live cid003 --task GFCM_0001 -o raw.mp4      # a real run, started in the TUI
 
 The result is what a screen recorder would give (one take, real time), so video/edit.py treats both the same.
 Every change of the screen is saved as SVG, rasterised once, and put together at 30 fps.
@@ -21,14 +22,15 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 from rich.cells import cell_len
 
-from rtlflow import config, replay
+from rtlflow import config, events, replay
 from rtlflow import state as state_mod
 from rtlflow.__main__ import _run_dir
 from rtlflow.tui.app import RtlflowApp
-from textual.widgets import DataTable
+from textual.widgets import Button, DataTable, Input, Select
 
 HOME_S = 4       # seconds of the idle start screen
 CELL = 12.2     # width of one character in Textual's SVG
@@ -105,6 +107,61 @@ async def film(source: Path, task: str | None, speed: float, size: tuple[int, in
     return shots, zero
 
 
+async def start_run(pilot: Any, cid: str, task: str) -> None:
+    """Fill in the New run dialog as a person would."""
+    app = pilot.app
+    while not app.dataset_idx:
+        await asyncio.sleep(0.2)
+    await pilot.press("n")
+    await asyncio.sleep(1.5)
+    app.screen.query_one("#cid", Select).value = cid
+    await asyncio.sleep(1.0)
+    app.screen.query_one("#ids", Input).focus()
+    for c in task:
+        await pilot.press("underscore" if c == "_" else c)
+        await asyncio.sleep(0.08)
+    await asyncio.sleep(1.0)
+    app.screen.query_one("#start", Button).focus()
+    await asyncio.sleep(0.8)
+    await pilot.press("enter")
+
+
+async def film_live(cid: str, task: str, size: tuple[int, int], out: Path, tail: float,
+                    limit: float) -> tuple[list[tuple[float, Path]], str]:
+    """Frames of a real run, and its id."""
+    app = RtlflowApp(follow=True)
+    shots: list[tuple[float, Path]] = []
+    last, before = "", {d.name for d in config.RUNS.iterdir()}
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause(1.0)
+        begin, end, run_id, starter = time.time(), None, None, None
+        while end is None or time.time() < end:
+            t = time.time()
+            if starter is None and t > begin + HOME_S:
+                starter = asyncio.create_task(start_run(pilot, cid, task))
+            if run_id is None and app.run_id and app.run_id not in before:
+                run_id = app.run_id
+                print(f"filming {run_id}", file=sys.stderr, flush=True)
+            svg = re.sub(r"terminal-\d+-", "t-", app.export_screenshot())
+            if svg != last:
+                f = out / f"{len(shots):06d}.svg"
+                f.write_text(svg)
+                shots.append((t, f))
+                last = svg
+            if end is None and run_id and app.st and not app.is_active():
+                end = t + tail
+            if t > begin + limit or (run_id is None and t > begin + 90):
+                print("giving up waiting", file=sys.stderr)
+                break
+            await asyncio.sleep(max(0.01, 0.1 - (time.time() - t)))
+        shots.append((time.time(), shots[-1][1]))
+        if starter and starter.done() and starter.exception():
+            raise starter.exception()
+    if run_id is None:
+        raise SystemExit("no run was started")
+    return shots, run_id
+
+
 def rasterise(svg: Path, width: int, env: dict[str, str]) -> Path:
     s = svg.read_text()
     s = re.sub(r"@font-face \{.*?\}", "", s, flags=re.DOTALL).replace("Fira Code", FONT)
@@ -121,7 +178,9 @@ def rasterise(svg: Path, width: int, env: dict[str, str]) -> Path:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("run")
+    p.add_argument("run", nargs="?")
+    p.add_argument("--live", metavar="CID", help="start a real run of --task in this category instead of a replay")
+    p.add_argument("--limit", type=float, default=3600, help="longest live run to film, in seconds")
     p.add_argument("--task")
     p.add_argument("--speed", type=float, default=1)
     p.add_argument("--size", default="120x34")
@@ -133,8 +192,14 @@ def main() -> int:
     work = a.frames or Path(tempfile.mkdtemp(prefix="rtlflow-film-"))
     work.mkdir(parents=True, exist_ok=True)
     cols, rows = (int(v) for v in a.size.split("x"))
-    source = _run_dir(a.run)
-    shots, zero = asyncio.run(film(source, a.task, a.speed, (cols, rows), work, a.tail))
+    if a.live:
+        shots, run_id = asyncio.run(film_live(a.live, a.task, (cols, rows), work, a.tail, a.limit))
+        started = next(e["ts"] for e in events.read(config.RUNS / run_id / "events.jsonl") if e["type"] == "run_start")
+        side = {"run": run_id, "zero": round(started - shots[0][0], 2), "speed": 1}
+    else:
+        source = _run_dir(a.run)
+        shots, zero = asyncio.run(film(source, a.task, a.speed, (cols, rows), work, a.tail))
+        side = {"run": replay.PREFIX + source.name, "zero": round(zero - shots[0][0], 2), "speed": a.speed}
     print(f"{len(shots)} frames over {shots[-1][0] - shots[0][0]:.0f} s", file=sys.stderr)
     env = font_env(work)
     with cf.ThreadPoolExecutor(24) as ex:
@@ -146,8 +211,7 @@ def main() -> int:
                     "-vf", "fps=30,format=yuv420p", "-c:v", "libx264", "-crf", "14", "-preset", "fast",
                     str(a.output)], check=True)
     # Where video/edit.py finds things in this video.
-    a.output.with_suffix(".json").write_text(json.dumps(
-        {"run": replay.PREFIX + source.name, "zero": round(zero - shots[0][0], 2), "speed": a.speed}))
+    a.output.with_suffix(".json").write_text(json.dumps(side))
     if not a.frames:
         shutil.rmtree(work)
     print(a.output)
