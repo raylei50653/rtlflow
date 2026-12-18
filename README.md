@@ -1,9 +1,117 @@
 # rtlflow
 
+**本機 LLM 自動撰寫、驗證並實作 RTL。** 按一次 Start，之後全部自動：模型依規格寫出 SystemVerilog，Lint 擋下的問題自動退回修正，
+模擬沒過就由模型分析原因再重寫；通過後自動送進 Vivado 量測面積、時序與功耗，最後還能讓模型反覆改寫，找出 FOM 更高、而且行為與原版一致的版本。
+模型跑在自己的電腦上，不呼叫任何雲端 API。
+
+![rtlflow](docs/demo.png)
+
+## Demo
+
+一次一鏡到底的實際執行：CVDP 題目 `cvdp_copilot_restoring_division_0001`（還原式除法器，medium），實際 34 分鐘，按下 Start 後沒有人工操作。
+
+| 階段 | 發生了什麼 |
+|---|---|
+| 第 1 版 | Lint 擋下語法錯誤，依 Lint 訊息自動修正；模擬沒過 |
+| 第 2 版 | 模型分析失敗原因後重寫；模擬仍沒過 |
+| 第 3 版 | 通過測試平台 |
+| Vivado | xczu7eg，250 MHz 時序達標，LUT 20、FF 28 |
+| 自動優化 3 輪 | 9 個改寫版中 1 個勝出：FOM 37.0 → 44.6（1.21 倍），LUT 20 → 18、動態功耗 513 → 440 µW |
+
+這是一次執行的紀錄，不是通過率：模型每次的輸出都不同。
+
+## 特色
+
+- **全程本機**：llama.cpp 執行 Qwen4-35B-A3B（Q4），一張 12 GB 的筆電 GPU 就夠。
+- **閉環修正**：沿用 NVIDIA [ACE-RTL](https://github.com/NVlabs/ACE-RTL) 的 generator / reflector / coordinator 流程，並在生成與模擬之間加上
+  Lint 關卡（iverilog + Verilator），擋下的問題直接退回給模型修。生成時模型只拿到題目規格，看不到測試平台。
+- **自動實作**：通過的設計自動送進 Vivado（out-of-context 合成、佈局、繞線），量 LUT / FF、WNS、Fmax 與動態功耗。
+- **FOM 優化**：FOM = Fmax ÷（動態功耗 × (LUT + FF)）。模型看量測結果提出改寫；改寫版必須 Lint 乾淨、介面不變、
+  通過原本的測試平台（5 個隨機種子），並在 4 萬個隨機週期內與原版逐拍一致，才會送去量測，最後只留下更好的版本。
+- **TUI**：Textual 介面即時顯示模型輸出、每一版的差異與失敗原因、Vivado 報告與 FOM；已完成的執行可以重播。
+- **影片工具**：`video/` 可以在沒有螢幕的情況下錄下一次實際執行，依事件紀錄自動剪輯、加字幕與配樂。
+
+![TUI](docs/tui.png)
+
+第 2 版模擬沒過的當下：左邊是每一版的 Lint 與模擬結果，右邊是失敗訊息和與第 1 版的差異，上方的流程列正在 REFLECT。
+
+## 流程
+
+```
+題目規格 ─► 寫 RTL ─► Lint ──擋下──► 依 Lint 訊息修正
+             ▲          │ 通過
+             │          ▼
+        照分析重寫 ◄── 模擬（CVDP 的 cocotb 測試平台）──沒過──► 模型分析原因
+                        │ 通過
+                        ▼
+                 Vivado 實作：面積、時序、功耗
+                        │
+                        ▼
+                 FOM 優化：改寫 → 驗證 → 量測，只留更好的
+```
+
+## 需求
+
+- Linux 或 Windows 11 的 WSL2（Arch 或 Debian / Ubuntu），WSL2 需開啟 systemd
+- NVIDIA GPU，12 GB VRAM；主機記憶體建議 64 GB（模型在記憶體裡約占 30 GB，Vivado 另需數 GB）
+- 約 40 GB 硬碟空間給模型（unsloth/Qwen4-35B-A3B-GGUF 的 UD-Q4_K_XL）
+- Vivado 2025.2（Windows 版，由 WSL 呼叫），用來量 PPA；沒有 Vivado 也能跑，加 `--vivado off` 即可
+
+## 安裝
+
+```sh
+git clone https://github.com/raylei50653/rtlflow && cd rtlflow
+scripts/setup.sh            # 先看缺什麼：scripts/setup.sh --check
+```
+
+`setup.sh` 每一步都會先檢查，已經有的就跳過，可以重複執行：
+
+1. 系統套件（pacman 或 apt）：git、編譯工具、cmake、Icarus Verilog、Yosys
+2. [uv](https://docs.astral.sh/uv/)，再用 `uv sync` 依 `uv.lock` 建立 Python 環境（uv 會自己下載 Python 3.12.16）
+3. Verilator 5.054（沒有的話從原始碼編到 `~/.local/opt/verilator`）
+4. 固定版本的 ACE-RTL、CVDP 與 CVDP 資料集
+5. llama.cpp（固定版本、CUDA，編到 `~/.local/opt/llama.cpp`；已有支援 `--moe-cache-mib` 的 llama-server 就沿用）
+6. 模型，約 34 GiB，下載到 Hugging Face 快取
+7. 這台電腦專用的 `config.local.toml`（Vivado 路徑等）和 `scripts/llama-server.local.env`
+8. Golden check：CVDP 的參考解答必須能通過本機的測試流程
+
+需要 sudo 和下載模型前都會先問；`--yes` 不問，`--no-model`、`--no-llama` 跳過對應步驟。
+無法自動化的部分：Windows 上的 NVIDIA 驅動、Vivado 與授權、WSL 的 systemd 設定，`setup.sh` 會列出還缺哪些。
+
+## 使用
+
+```sh
+uv run rtlflow                                    # TUI；按 n 建立新的執行
+uv run rtlflow run --cid cid003 --id cvdp_copilot_restoring_division_0001 --optimize 3
+uv run rtlflow replay <run>                       # 重播一次已完成的執行
+```
+
+模型伺服器（`scripts/llama-server.sh`）沒在跑時會自動啟動；設定都在 `config.toml`，這台電腦專用的值放在 `config.local.toml`。
+
+## 限制
+
+- 目前只吃 CVDP 格式的題目（規格加 cocotb 測試平台）；自己的設計要先整理成同樣格式。
+- 與原版逐拍比對只涵蓋預設參數、單一時脈的設計；規格沒定義的輸入（例如除以零）也要求一致，所以偏嚴格。
+- Vivado 由 WSL 呼叫 Windows 版；純 Linux 上請用 `--vivado off`，或自行調整 `rtlflow/vivado.py`。
+
+## 授權與致謝
+
+rtlflow 以 [MIT](LICENSE) 授權釋出。以下專案在安裝或執行時取用，不包含在本 repo 中：
+
+- [ACE-RTL](https://github.com/NVlabs/ACE-RTL)（NVIDIA，程式碼為 Apache-2.0）
+- [CVDP benchmark](https://github.com/NVlabs/cvdp_benchmark)（NVIDIA，Apache-2.0）與
+  [資料集](https://huggingface.co/datasets/nvidia/cvdp-benchmark-dataset)（授權見資料集頁面）
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)、[Qwen4-35B-A3B GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)（unsloth）
+- Demo 影片配樂：Distrion & Alex Skrindo - Entropy [NCS Release]，Music provided by NoCopyrightSounds（[ncs.io/entropy](https://ncs.io/entropy)）
+
+---
+
+# Documentation (English)
+
 Automated RTL design on a local model: llama.cpp (Qwen4-35B-A3B) → NVIDIA's
 [ACE-RTL](https://github.com/NVlabs/ACE-RTL) generator/reflector/coordinator loop
 → lint (iverilog + Verilator) → [CVDP](https://github.com/NVlabs/cvdp_benchmark) cocotb
-harness (native, no Docker) → Vivado OOC synthesis/implementation for PPA — driven from a
+harness (native, no Docker) → Vivado OOC synthesis/implementation for PPA → FOM optimisation — driven from a
 Textual TUI.
 
 ## Status
@@ -16,13 +124,21 @@ Textual TUI.
 | P2.5 | lint stage before simulation, lint-fix loop on the generator | working |
 | P2.6 | replay of finished runs, spec tab, step-by-step iterations | working |
 | P2.7 | pipeline strip, follow mode, one-take video tools (`video/`) | working |
-| P3 | own designs + PPA feedback loop | – |
+| P2.8 | Vivado power and FOM, FOM optimisation loop, video captions and music | working |
+| P3 | own (non-CVDP) designs | – |
 
 ## Setup
 
 ```sh
-scripts/setup.sh        # pinned ACE-RTL + CVDP checkouts, .venv (Python 3.12.16), dataset, golden check
+scripts/setup.sh            # everything; --check only reports, --yes asks nothing, --no-model, --no-llama, --video
 ```
+
+It installs what is missing and skips what is there: system packages (pacman or apt), uv and the Python environment
+(`uv sync`, Python 3.12.16), Verilator 5.054, the pinned ACE-RTL and CVDP checkouts and dataset, llama.cpp (pinned,
+CUDA) unless a llama-server with `--moe-cache-mib` exists, the model (unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL, ~34 GiB),
+and a golden check. It writes `config.local.toml` (merged over `config.toml`: Vivado root and work folder) and
+`scripts/llama-server.local.env` (llama-server and model paths for `scripts/llama-server.sh`), keeping existing
+ones; neither is tracked. Not automated: the NVIDIA driver, Vivado and its license, systemd in WSL.
 
 ## TUI
 
@@ -34,8 +150,8 @@ rtlflow            # or: rtlflow tui
 ┌ status: LLM ● model busy/idle tok t/s │ runs active │ vivado running/queued │ RAM │ GPU ┐
 │ Runs (status, passed)   │ Tasks: status, iters, lint fixes, LLM min, tokens, vivado, PPA, met │
 │                         ├──────────────────────────────────────────────────────────────────┤
-│ Summary of the run      │ 0 Spec │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Lint/Sim │ 5 Vivado │ 6 Events │
-└ n new run · p replay · x stop run · e open RTL in $EDITOR · z zoom · r reload · 0-6 tabs · q quit ┘
+│ Summary of the run      │ 0 Spec │ 1 Live │ 2 Iterations │ 3 RTL │ 4 Lint/Sim │ 5 Vivado │ 6 FOM │ 7 Events │
+└ n new run · p replay · x stop run · e open RTL in $EDITOR · z zoom · f follow · r reload · 0-7 tabs · q quit ┘
 ```
 
 - **Spec**: the task as the generator gets it (prompt and context files, never the harness).
@@ -96,8 +212,9 @@ rtlflow vivado <run> [--mode synth|impl] [--part ...] [--clock-ns ...]   # (re)r
 rtlflow server [status|start|stop]
 ```
 
-(`rtlflow` is `.venv/bin/rtlflow`.) If llama-server is not up on `config.toml [llm].base_url`,
-the launch script is started as the systemd user unit `rtlflow-llama-server`.
+(`rtlflow` is `uv run rtlflow`, or `.venv/bin/rtlflow`.) If llama-server is not up on `config.toml [llm].base_url`,
+the launch script (`[llm].launch_script`, by default `scripts/llama-server.sh`) is started as the systemd user unit
+`rtlflow-llama-server`.
 
 Defaults are sized for one llama-server slot (`-np 1`): `--attempts 1 --workers 1`.
 ACE-RTL's own defaults (5 attempts × 4 datapoints) would only queue on that slot, and
@@ -142,13 +259,13 @@ jobs run, each waits for `[vivado].min_free_gb` free Windows RAM.
   `TOPLEVEL`), i.e. exactly what the testbench compiled. Default parameters.
 - pyslang finds the ports; 1-bit inputs named like `clk`/`clock`/`aclk` are clocks.
   Sequential tops: `create_clock` per clock (async groups if several), inputs
-  0.25/0.50 ns, outputs 0 ns (the yolo26_fpga OOC budget). Combinational tops:
+  0.25/0.50 ns, outputs 0 ns (an out-of-context I/O budget). Combinational tops:
   virtual clock, so WNS is in→out path delay against the period.
 - `synth_design -mode out_of_context`, then (impl) opt/place/phys_opt/route.
   Success is read from the reports; `vivado.bat` exit codes are unreliable.
 - Results are cached by content hash in `~/.cache/rtlflow/vivado/<key>/`.
-- Default part `xczu7eg-ffvc1156-2-e` @ 4 ns (the part yolo26_fpga's license and
-  flow are proven on). A tiny module still costs ~2.5 min (impl) — mostly Vivado
+- Default part `xczu7eg-ffvc1156-2-e` @ 4 ns (`[vivado].part` and `clock_ns`: any part your Vivado
+  license covers). A tiny module still costs ~2.5 min (impl) — mostly Vivado
   start-up, device load and the fixed synth/P&R overhead.
 - Fmax is a path-delay figure: the shortest period at which every path still meets its requirement (a half-cycle path
   counts double) and the flip-flops' own minimum period holds. It ignores the limits of clock buffers.

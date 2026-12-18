@@ -6,3 +6,5 @@ runs/
 outputs/
 *.pyc
 video/out/
+config.local.toml
+scripts/llama-server.local.env

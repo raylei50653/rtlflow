@@ -1,9 +1,12 @@
-# rtlflow configuration. Paths may use ~. Override any key with RTLFLOW_<SECTION>_<KEY>.
+# rtlflow defaults. Machine-specific values go in config.local.toml (written by scripts/setup.sh, not tracked), which
+# is merged over this file. Paths may use ~; relative paths are from the repository root. Override any scalar with
+# RTLFLOW_<SECTION>_<KEY>.
 
 [llm]
 # llama-server (OpenAI-compatible). Upstream default port is 9931.
 base_url = "http://127.0.0.1:9931/v1"
-launch_script = "~/developer/models/scripts/llama-server-qwen4-35b.sh"
+# Started as the systemd user unit rtlflow-llama-server when the server is not up.
+launch_script = "scripts/llama-server.sh"
 # One server serves every ACE-RTL role; the role travels in the model name
 # (local-generator / local-reflector / local-coordinator) and picks the sampling below.
 request_timeout_s = 1800
@@ -60,13 +63,14 @@ timeout_s = 60
 
 [vivado]
 root = "/mnt/c/AMDDesignTools/2025.2/Vivado"
-work = "/mnt/d/Documents/vivado/rtlflow"
+# Job folders; must be on a Windows drive (setup.sh picks %USERPROFILE%\rtlflow-vivado).
+work = "/mnt/c/rtlflow-vivado"
 cmd = "/mnt/c/Windows/System32/cmd.exe"
 part = "xczu7eg-ffvc1156-2-e"
 clock_ns = 4.0
 jobs = 4
 max_parallel = 2
 # Wait before starting a Vivado job until Windows has this much free RAM (WSL's VM counts against it).
-# CVDP-size modules need ~2-3 GB; yolo26_fpga's 10 GB rule is for full-core runs.
+# CVDP-size modules need ~2-3 GB; large designs need far more.
 min_free_gb = 4
 timeout_s = 1800

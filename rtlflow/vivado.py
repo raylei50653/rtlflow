@@ -7,7 +7,7 @@ Flow per design:
   3. lint(): Verilator --lint-only -Wall, recorded (not a gate).
   4. Windows Vivado in batch mode from WSL (cmd.exe), work dir on the Windows
      drive. Sequential designs get create_clock on their clock port(s) with the
-     yolo26_fpga OOC I/O budget (in 0.25/0.50 ns, out 0 ns). Combinational designs
+     an out-of-context I/O budget (in 0.25/0.50 ns, out 0 ns). Combinational designs
      get a virtual clock, so the in->out delay is timed against the period.
   5. Reports are parsed here; success is judged from the reports, not from
      Vivado's exit code (vivado.bat returns 1 even for -version).

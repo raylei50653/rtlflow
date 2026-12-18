@@ -1,4 +1,8 @@
-"""Load config.toml and build the process environment for harness/ACE-RTL runs."""
+"""Load config.toml and build the process environment for harness/ACE-RTL runs.
+
+config.toml holds the defaults and is tracked; config.local.toml next to it (written by scripts/setup.sh, not tracked)
+holds what belongs to this machine and is merged over it, table by table.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +14,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = Path(os.environ.get("RTLFLOW_CONFIG", ROOT / "config.toml"))
+LOCAL_PATH = CONFIG_PATH.with_name("config.local.toml")
 VENV_BIN = ROOT / ".venv" / "bin"
 CVDP_REPO = ROOT / "external" / "cvdp_benchmark"
 ACE_SCRIPTS = ROOT / "skills" / "ace-rtl" / "scripts"
@@ -17,10 +22,21 @@ DATASETS = ROOT / "datasets" / "cvdp-benchmark-dataset"
 RUNS = ROOT / "runs"
 
 
+def merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """`over` on top of `base`: tables merge key by key, anything else is replaced."""
+    out = dict(base)
+    for key, value in over.items():
+        out[key] = merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
 @cache
 def load() -> dict[str, Any]:
     with CONFIG_PATH.open("rb") as f:
         cfg = tomllib.load(f)
+    if LOCAL_PATH.is_file():
+        with LOCAL_PATH.open("rb") as f:
+            cfg = merge(cfg, tomllib.load(f))
     # RTLFLOW_<SECTION>_<KEY> overrides a scalar in a top-level section.
     for section, values in cfg.items():
         if not isinstance(values, dict):
@@ -38,7 +54,9 @@ def get(section: str, key: str, default: Any = None) -> Any:
 
 
 def path(section: str, key: str) -> Path:
-    return Path(str(get(section, key))).expanduser()
+    """A path setting; ~ is expanded and a relative path is taken from the repository root."""
+    p = Path(str(get(section, key))).expanduser()
+    return p if p.is_absolute() else ROOT / p
 
 
 def tool_env(base: dict[str, str] | None = None) -> dict[str, str]:
