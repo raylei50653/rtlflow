@@ -38,6 +38,8 @@ WIN_FONTS = "file:///mnt/c/Windows/Fonts"
 PAPER, INK = "f6f1e6", "1f3a5f"  # background, and the colour of titles and progress
 COMMAND = ".venv/bin/rtlflow tui --follow"
 TITLE_S, FLOW_S, PPA_S, END_S = 8, 10, 12, 9  # seconds
+REJECTED = {"vivado": "通過", "lint": "Lint 沒過，淘汰", "interface": "改了埠或參數，淘汰", "duplicate": "和之前的版本相同，淘汰",
+            "sim": "測試平台沒過，淘汰", "differs": "輸出和原版不同，淘汰", "error": "回答裡沒有完整的 RTL，淘汰"}  # optimize.verify
 
 
 def term_font(style: str) -> Path | None:
@@ -113,6 +115,10 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
     def begin(name: str, ts: float, x: float) -> None:
         steps.append({"name": name, "at": round(x, 2), "done": None, "ok": True, "note": "", "ts": ts})
 
+    def close(x: float) -> None:
+        """End the waits that last until something else happens."""
+        waits[:] = [(a, x if b == 1e9 else b, *rest) for a, b, *rest in waits]
+
     def finish(name: str, ts: float, x: float, note: str = "", ok: bool = True) -> None:
         if not steps or steps[-1]["done"] is not None:
             begin(name, ts, x)
@@ -120,6 +126,7 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
         s.update(done=round(x, 2), ok=ok, note=note or f"{ts - s['ts']:.0f} 秒")
 
     live = not replay.is_replay(run_dir.name)
+    n_variants = next((e["variants"] for e in evs if e["type"] == "opt_start"), 0)
     load = max(0.0, evs[0]["ts"] - st["started"]) if live else 0  # llama-server starting
     marks.append((0, max(0.2, zero - load), 1, "人只做一件事：選題目，按下 Start",
                   "之後每一步由程式自動接續，畫面也會自己跟著切換"))
@@ -128,12 +135,64 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
         begin("啟動模型", st["started"], zero - load)
         finish("", evs[0]["ts"], zero)
     failed, role, judged, blocked, current = 0, None, False, False, ""  # judged: the newest candidate has its verdict
-    for e in evs:
+    opt: dict[str, Any] = {}  # the search for a better FOM: best so far, the round, and its variants' verdicts
+    num = lambda f: f"{f:,.0f}" if f >= 100 else f"{f:.1f}"  # noqa: E731
+    for i, e in enumerate(evs):
         x, kind = at(e["ts"]), e["type"]
         t = st["tasks"].get(e.get("id") or "", {})
         if kind == "task_start":
             failed, role, judged, blocked, current = 0, None, False, False, e["id"]
             marks.append((x, x + 6.5, 0.85, "自動讀入題目的規格", "生成時只給模型題目，不給測試平台"))
+        elif kind == "opt_start":
+            close(x)
+            waits.append((x, 1e9, "自動優化：先重跑原版的模擬，當作比較基準", "時序達標之後，接著讓模型提高 FOM"))
+            opt = {"best": e["fom"], "round": 0, "since": x, "verdicts": {}, "open": True}
+        elif opt and kind == "llm_start":
+            if opt["open"]:  # the first call of a round asks for ideas
+                close(x)
+                opt.update(round=opt["round"] + 1, since=x, verdicts={}, open=False, calls=0)
+                begin(f"第 {opt['round']} 輪改寫", e["ts"], x)
+            opt["calls"] += 1
+        elif opt and kind == "llm_end":
+            r, n = opt["round"], len(opt["verdicts"]) + 1
+            waits.append((x - e["seconds"] / side.get("speed", 1), x, *(
+                (f"第 {r} 輪優化：模型看 Vivado 量測結果，想出改寫方向", "以目前最好的版本為起點") if opt["calls"] == 1
+                else (f"第 {r} 輪優化：模型寫出第 {n} 個改寫版", f"{e.get('completion_tokens') or 0:,} tokens · {e['seconds']:.0f} 秒"))))
+            opt["since"] = x
+        elif kind == "opt_variant":
+            # A verdict after Vivado, or before it: an error can be either.
+            measured = lambda v: v["verdict"] == "measured" or (  # noqa: E731
+                v["verdict"] == "error" and opt["verdicts"].get(v["variant"], {}).get("verdict") == "vivado")
+            measuring = measured(e)
+            opt["verdicts"][e["variant"]] = e
+            if not measuring:
+                waits.append((opt["since"], x, f"改寫版 {e['variant']} 自動檢查：Lint、模擬、與原版逐拍比對",
+                              "模擬一直等不到結果，自動停掉並淘汰" if "no result after" in e["detail"]
+                              else REJECTED.get(e["verdict"], "沒過，淘汰")))
+            more = next((n for n in evs[i + 1:] if n["type"] in ("opt_variant", "opt_end", "llm_start")), None)
+            ready = [v for v in opt["verdicts"].values() if v["verdict"] == "vivado"]
+            out = [v for v in opt["verdicts"].values() if v["verdict"] not in ("vivado", "measured")]
+            last = more is None or more["type"] != "opt_variant" or measured(more) != measuring
+            if not measuring and last and (more is None or more["type"] != "llm_start" or len(opt["verdicts"]) >= n_variants):
+                finish("", e["ts"], x, f"{len(ready)}/{len(opt['verdicts'])} 通過", bool(ready))
+                marks.append((x + 0.5, x + 6.5, 0.9, f"先過測試才量測：{len(ready)} 個通過，{len(out)} 個淘汰" if out else "改寫版全部通過測試", ""))
+                if ready:
+                    begin(f"第 {opt['round']} 輪量測", e["ts"], x)
+                    waits.append((x, 1e9, "通過的版本自動送進 Vivado 量測", ""))
+                opt["open"] = True
+            elif measuring and last:
+                top = max([v["fom"] or 0 for v in opt["verdicts"].values()])
+                better = top > opt["best"] * 1.01
+                finish("", e["ts"], x, f"FOM {num(top)}", better)
+                marks.append((x + 0.5, x + 8.5, 0.9, f"第 {opt['round']} 輪：FOM {num(opt['best'])} → {num(top)}" if better
+                              else f"第 {opt['round']} 輪沒有更好，保留原本的版本", ""))
+                opt.update(best=max(top, opt["best"]), open=True)
+        elif kind == "opt_end":
+            close(x)
+            gain = (e["fom"] or 0) / e["base_fom"]
+            marks.append((x + 8.5 if opt["verdicts"] else x + 0.5, x + tail + 6, 0.9, *(
+                (f"自動優化完成：FOM {num(e['base_fom'])} → {num(e['fom'])}", f"提升 {gain:.2f} 倍") if e["best"] != "original"
+                else ("自動優化完成：改寫版都沒有更好，保留原本的設計", "只採用通過驗證、而且量測後確實更好的版本"))))
         elif kind == "llm_start":
             if e["role"] == "generator":
                 if role not in (None, "generator") and judged and failed:
@@ -228,7 +287,7 @@ def make_plan(raw: Path, run: str | None, zero: float | None, tail: float) -> di
              "branch": "demo-prep", "type": COMMAND, "wait": 0.6}]},
         "title": {"name": "rtlflow", "line": "本機 LLM 自動撰寫、驗證並實作 RTL", "over": "期末報告", "foot": "",
                   "facts": [["執行環境", f"本機{' WSL2 ' if wsl else ''}部署，不依賴雲端"], ["使用模型", facts[0]], ["推論與硬體", " · ".join(facts[1:])]]},
-        "flow": True,
+        "flow": {"optimize": bool(n_variants)},
         "auto": {"steps": [{k: v for k, v in s.items() if k != "ts"} for s in steps], "start": round(zero - load, 2),
                  "end": round(zero - load + wall, 2) if live else None},  # None: a replay's clock is not real time
         "segments": segs,
@@ -417,6 +476,7 @@ td:first-child, th:first-child {{ text-align: left; font-weight: 700; }}
 td small {{ font-size: 24px; font-weight: 400; color: #6d6652; margin-left: 10px; }}
 td:last-child {{ font-weight: 700; color: #{INK}; }}
 td:nth-child(4) {{ color: #2f7d5b; }}
+td.same {{ color: #8a8170; font-weight: 400; }}
 tr.fom td {{ border-bottom: 0; background: #ece3cc; }}
 .stats {{ display: flex; justify-content: center; gap: 32px; }}
 .stats div {{ width: 350px; padding: 32px 0 28px; border-radius: 10px; background: #fffdf8; border: 1.5px solid #d9cdb0;
@@ -426,7 +486,7 @@ tr.fom td {{ border-bottom: 0; background: #ece3cc; }}
 """
 
 
-def flow_layers() -> list[str]:
+def flow_layers(optimize: bool = False) -> list[str]:
     """The workflow: one thing a person does, and everything that follows from it."""
     def box(x: int, y: int, name: str, by: str, cls: str = "") -> str:
         return f"<div class='box {cls}' style='left:{x}px;top:{y}px'>{name}<small>{by}</small></div>"
@@ -451,8 +511,12 @@ def flow_layers() -> list[str]:
         right(1045, 1170, "通過") + box(1170, 440, "模擬測試", "cocotb"),
         arrow("M1290 572V766H1061", "M1045 766l18 -10v20z", bad, "沒過", 1340, 650) + box(805, 700, "分析原因", "本機 LLM")
         + arrow("M805 766H560V588", "M560 572l-10 18h20z", bad, "照分析重寫", 660, 782),
-        right(1410, 1535, "通過") + box(1535, 440, "FPGA 實作", "Vivado", "last")
-        + "<div class='lab' style='left:1505px;top:590px;color:#5d6470;font-weight:400'>面積、時序、功耗報告</div>"]
+        right(1410, 1535, "通過") + box(1535, 440, "FPGA 實作", "Vivado", "" if optimize else "last")
+        + f"<div class='lab' style='left:{1355 if optimize else 1505}px;top:{600 if optimize else 590}px;color:#5d6470;"
+          "font-weight:400'>面積、時序、功耗報告</div>"] + ([
+        arrow("M1655 572V686", "M1655 700l-10 -18h20z", ok) + box(1535, 700, "優化 FOM", "本機 LLM ＋ Vivado", "last")
+        + "<div class='lab' style='left:1405px;top:845px;width:500px;color:#5d6470;font-weight:400'>"
+          "改寫、驗證、量測，只留更好的</div>"] if optimize else [])
 
 
 def cards(work: Path, plan: dict[str, Any]) -> dict[str, list[Path]]:
@@ -468,13 +532,16 @@ def cards(work: Path, plan: dict[str, Any]) -> dict[str, list[Path]]:
                   f"<h2 class='c' style='top:500px'>{e(t['line'])}</h2><div class='rule' style='top:620px'></div>",
                   f"<div class='c facts' style='top:680px'>{facts}</div>", f"<p class='c foot' style='top:880px'>{e(t['foot'])}</p>"],
         "end": [bg, f"<h2 class='c' style='top:220px'>{e(z['line'])}</h2><div class='rule' style='top:345px'></div>",
-                f"<div class='c stats' style='top:430px'>{stats}</div>", f"<p class='c foot' style='top:820px'>{e(z['foot'])}</p>"]}
+                f"<div class='c stats' style='top:430px'>{stats}</div>", f"<p class='c foot' style='top:820px'>{e(z['foot'])}</p>"
+                + (f"<p class='c foot' style='top:875px;font-size:22px'>{e(z['credit'])}</p>" if z.get("credit") else "")]}
     if plan.get("flow"):
-        pages["flow"] = flow_layers()
+        pages["flow"] = flow_layers(isinstance(plan["flow"], dict) and plan["flow"].get("optimize"))
     if p := plan.get("ppa"):
         head = "".join(f"<th>{e(a)}<small>{e(b)}</small></th>" for a, b in p["columns"])
         rows = "".join(f"<tr class='{'fom' if r[0].startswith('FOM') else ''}'><td>{e(r[0])}<small>{e(r[1])}</small></td>"
-                       + "".join(f"<td>{e(c)}</td>" for c in r[2:]) + "</tr>" for r in p["rows"])
+                       # a cell is "text", or ["text", "same"] for a change that is not an improvement
+                       + "".join(f"<td class='{c[1]}'>{e(c[0])}</td>" if isinstance(c, list) else f"<td>{e(c)}</td>"
+                                 for c in r[2:]) + "</tr>" for r in p["rows"])
         pages["ppa"] = [f"{bg}<h2 class='c' style='top:80px'>{e(p['line'])}</h2><p class='c sub' style='top:175px'>{e(p['sub'])}</p>",
                         f"<div class='c' style='top:260px'><table>{f'<tr><th></th>{head}</tr>' if head else ''}{rows}</table></div>",
                         "<div class='c foot' style='top:890px;font-size:25px;line-height:1.6'>"

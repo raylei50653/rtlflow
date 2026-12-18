@@ -201,7 +201,7 @@ def main() -> int:
     p.add_argument("--frames", type=Path, help="keep the frames here")
     p.add_argument("-o", "--output", type=Path, required=True)
     a = p.parse_args()
-    work = a.frames or Path(tempfile.mkdtemp(prefix="rtlflow-film-"))
+    work = (a.frames or Path(tempfile.mkdtemp(prefix="rtlflow-film-"))).resolve()  # fontconfig needs an absolute path
     work.mkdir(parents=True, exist_ok=True)
     cols, rows = (int(v) for v in a.size.split("x"))
     if a.live:
