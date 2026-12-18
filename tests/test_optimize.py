@@ -87,3 +87,19 @@ def test_parse_files():
     assert list(optimize.parse_files(two, ["rtl/a.sv", "rtl/b.sv"])) == ["rtl/a.sv", "rtl/b.sv"]
     with pytest.raises(ValueError):
         optimize.parse_files("I cannot improve this.", ["rtl/a.sv"])
+
+
+@needs_iverilog
+def test_a_simulation_that_never_ends_is_stopped_with_its_children(tmp_path):
+    import subprocess
+    import time
+
+    harness = tmp_path / "harness"
+    (harness / "src").mkdir(parents=True)
+    (harness / "rtl").mkdir()
+    (harness / "rtl/a.sv").write_text("module a; endmodule\n")
+    (harness / "docker-compose.yml").write_text("services:\n  t:\n    command: sh -c 'sleep 4321 | cat'\n")
+    t = time.monotonic()
+    assert "no result after 1 s" in optimize.simulate(harness, {"rtl/a.sv": "module a; endmodule\n"}, tmp_path, 2, limit=1)
+    assert time.monotonic() - t < 10
+    assert not subprocess.run(["pgrep", "-f", "sleep 4321"], capture_output=True, text=True).stdout

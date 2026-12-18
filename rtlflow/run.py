@@ -372,10 +372,16 @@ def optimize_tasks(run_dir: Path, state: RunState, events: EventLog, rows: dict[
                     events.emit("opt_variant", id=tid, variant=v["name"], verdict=v["verdict"], detail=v["detail"][:200],
                                 fom=v["metrics"].get("fom"))
 
-        result = optimize.Optimizer(
+        search = optimize.Optimizer(
             run_dir / "opt" / tid, rows[tid]["input"]["prompt"], harness, base, settings, ask, rounds=rounds,
             variants=variants, tag=f"{run_dir.name}-{tid.removeprefix('cvdp_copilot_')}-opt", update=update,
-            before_vivado=lambda: llm_server.make_room(min_gb, log), log=log).run()
+            before_vivado=lambda: llm_server.make_room(min_gb, log), log=log)
+        try:
+            result = search.run()
+        except (RuntimeError, OSError) as exc:  # the run's own results stand
+            log(f"optimize: {tid}: {exc}")
+            update(search.snapshot("error"))
+            continue
         best = next((v for v in result["variants"] if v["name"] == result["best"]), result["base"])
         events.emit("opt_end", id=tid, best=result["best"], fom=best["metrics"].get("fom"), base_fom=base["fom"])
     state.update(current=None)

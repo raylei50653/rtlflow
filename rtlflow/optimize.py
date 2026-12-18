@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -96,8 +97,11 @@ def interface(files: dict[str, str], top: str) -> tuple[Any, ...] | str:
     return ports, params
 
 
-def simulate(harness: Path, files: dict[str, str], work: Path, seeds: int) -> str:
-    """Run the benchmark's testbench on `files` once per seed. "" if every run passes, else what went wrong."""
+def simulate(harness: Path, files: dict[str, str], work: Path, seeds: int, limit: float = 600) -> str:
+    """Run the benchmark's testbench on `files` once per seed. "" if every run passes, else what went wrong.
+
+    A testbench that waits for a signal which never comes simulates forever: after `limit` seconds it is stopped.
+    """
     if str(config.ACE_SCRIPTS) not in sys.path:
         sys.path.insert(0, str(config.ACE_SCRIPTS))
     import yaml
@@ -120,12 +124,15 @@ def simulate(harness: Path, files: dict[str, str], work: Path, seeds: int) -> st
             env = {**compose_env(service.get("environment"), service.get("env_file"), box.resolve()),
                    "COCOTB_RANDOM_SEED": str(seed)}
             env["PATH"] = config.tool_env()["PATH"]
+            p = subprocess.Popen(compose_command(service.get("command", ""), box.resolve()), shell=True, cwd=cwd, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
             try:
-                r = subprocess.run(compose_command(service.get("command", ""), box.resolve()), shell=True, cwd=cwd, env=env,
-                                   capture_output=True, text=True, errors="replace", timeout=600)
-                out, code = out + r.stdout + r.stderr, code or r.returncode
+                text, _ = p.communicate(timeout=limit)
+                out, code = out + text, code or p.returncode
             except subprocess.TimeoutExpired:
-                out, code = out + "\n[timeout]", 124
+                os.killpg(p.pid, signal.SIGKILL)  # the simulator too, not only the shell that started it
+                p.communicate()
+                out, code = out + f"\nError: no result after {limit:.0f} s, the testbench waits for something that never happens", 124
         (work / f"sim_{seed}.txt").write_text(out)
         shutil.rmtree(box, ignore_errors=True)
         if code == 0:
@@ -376,7 +383,7 @@ class Optimizer:
                             {**base, "fom": vivado.figure_of_merit(base)})
         self.best = self.base
         self.tried: list[Variant] = []
-        self.round = 0
+        self.round, self.limit = 0, 600.0
         self.stage = "plan"
         self.started = time.time()
 
@@ -425,7 +432,7 @@ class Optimizer:
             v.verdict, v.detail = "interface", now if isinstance(now, str) else "ports or parameters changed"
         elif any(list(map(bare, v.files.values())) == list(map(bare, o.files.values())) for o in [self.base, *self.tried] if o is not v):
             v.verdict, v.detail = "duplicate", "same source as an earlier version"
-        elif bad := simulate(self.harness, v.files, folder, self.seeds):
+        elif bad := simulate(self.harness, v.files, folder, self.seeds, self.limit):
             v.verdict, v.detail = "sim", bad
         elif bad := compare(self.original, v.files, self.top, self.ports, folder / "compare"):
             v.verdict, v.detail = "differs", bad
@@ -444,7 +451,11 @@ class Optimizer:
             v.verdict, v.detail = "error", "; ".join(m.get("errors") or []) or str(m.get("status"))
 
     def run(self) -> dict[str, Any]:
-        self.work.mkdir(parents=True, exist_ok=True)
+        (self.work / "original").mkdir(parents=True, exist_ok=True)
+        t = time.monotonic()
+        if bad := simulate(self.harness, self.original, self.work / "original", self.seeds):
+            raise RuntimeError(f"the original does not pass its own testbench with {self.seeds} seeds: {bad}")
+        self.limit = max(30.0, 10 * (time.monotonic() - t))  # a rewrite needs about as long as the original
         for self.round in range(1, self.rounds + 1):
             here = self.work / f"round_{self.round}"
             here.mkdir(exist_ok=True)
