@@ -1090,8 +1090,11 @@ class RtlflowApp(App):
             waiting = sum(v["verdict"] == "vivado" for v in opt["variants"]) if opt["stage"] == "measure" else 0
             running = min(waiting, int(config.get("vivado", "max_parallel", 2)))
             viv_running, viv_queued = viv_running + running, viv_queued + waiting - running
-        parts.append((f"  │ runs active {runs_active}", ""))
-        parts.append((f"  │ vivado {viv_running} running {viv_queued} queued", "cyan" if viv_running else ""))
+        # Short enough for 120 columns while the model is busy, so the GPU at the end is not cut off.
+        if runs_active > 1:
+            parts.append((f"  │ runs {runs_active}", ""))
+        parts.append((f"  │ vivado {viv_running} running" + (f" {viv_queued} queued" if viv_queued else ""),
+                      "cyan" if viv_running else ""))
         h = self.host
         if h:
             parts.append((f"  │ RAM {h['ram_used']:.0f}/{h['ram_total']:.0f} GB", ""))
